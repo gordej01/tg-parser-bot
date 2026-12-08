@@ -39,11 +39,11 @@ try:
     ADMIN_IDS = {int(x) for x in os.environ["ADMIN_ID"].split(",") if x.strip()}
     fernet = Fernet(os.environ["ENCRYPT_KEY"].encode())
 except KeyError as e:
-    sys.exit(f"В .env нет переменной {e}")
+    sys.exit(f"У .env немає змінної {e}")
 except ValueError as e:
-    sys.exit(f"Неверное значение в .env: {e}")
+    sys.exit(f"Неправильне значення в .env: {e}")
 
-# тарифы: ключ -> (дней, цена в звёздах)
+# тарифи: ключ -> (днів, ціна в зірках)
 PLANS = {
     "7":  (7,  int(os.getenv("PRICE_7",  "100"))),
     "30": (30, int(os.getenv("PRICE_30", "250"))),
@@ -56,7 +56,7 @@ UAH = {
     "90": int(os.getenv("UAH_90", "449")),
 }
 
-# персональные скидки: DISCOUNTS=user_id:процент,user_id:процент
+# персональні знижки: DISCOUNTS=user_id:відсоток,user_id:відсоток
 DISCOUNTS = {}
 for item in os.getenv("DISCOUNTS", "").split(","):
     if ":" in item:
@@ -76,13 +76,13 @@ def uah_for(uid, key):
     return apply_pct(UAH[key], discount_for(uid))
 
 
-# оплата гривнями на monobank (ручное подтверждение админом)
+# оплата гривнями на monobank (ручне підтвердження адміном)
 MONO_CARD = os.getenv("MONO_CARD", "").strip()
 MONO_JAR = os.getenv("MONO_JAR", "").strip()
 MONO_ON = bool(MONO_CARD or MONO_JAR)
 
-REF_DAYS = int(os.getenv("REF_DAYS", "7"))          # бонус за приглашённого
-STAR_UAH = float(os.getenv("STAR_UAH", "0.55"))     # примерно грн за 1 ⭐ (для /stats)
+REF_DAYS = int(os.getenv("REF_DAYS", "7"))          # бонус за запрошеного
+STAR_UAH = float(os.getenv("STAR_UAH", "0.55"))     # приблизно грн за 1 ⭐ (для /stats)
 
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "50000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
@@ -183,7 +183,7 @@ def paid_count(uid):
 
 
 def base_discount(uid):
-    """Ручная скидка из .env или скидка постоянного покупателя (большая)."""
+    """Ручна знижка з .env або знижка постійного покупця (більша)."""
     pct = DISCOUNTS.get(uid, 0)
     n = paid_count(uid)
     for need, p in LOYALTY:
@@ -193,7 +193,7 @@ def base_discount(uid):
 
 
 def promo_valid(code, uid):
-    """Процент промокода, если он действует для пользователя, иначе 0."""
+    """Відсоток промокоду, якщо він діє для користувача, інакше 0."""
     if not code:
         return 0
     row = db.execute(
@@ -213,7 +213,7 @@ def promo_valid(code, uid):
 
 
 def applied_promo(uid):
-    """Промокод, который сейчас реально снижает цену (иначе None)."""
+    """Промокод, який зараз реально знижує ціну (інакше None)."""
     row = db.execute("SELECT promo FROM users WHERE user_id=?", (uid,)).fetchone()
     code = row[0] if row and row[0] else None
     if code and promo_valid(code, uid) > base_discount(uid):
@@ -270,7 +270,7 @@ sem = asyncio.Semaphore(MAX_PARALLEL)
 PRIVATE = F.chat.type == "private"
 
 
-# ---------- утилиты парсинга ----------
+# ---------- утиліти парсингу ----------
 def normalize(target):
     for prefix in ("https://t.me/", "http://t.me/", "t.me/", "@"):
         if target.startswith(prefix):
@@ -300,7 +300,7 @@ async def resolve_entity(client, target):
     info = await client(CheckChatInviteRequest(h))
     if isinstance(info, ChatInviteAlready):
         return info.chat
-    raise RuntimeError("Ваш аккаунт не состоит в этом чате. Сначала вступите в него.")
+    raise RuntimeError("Ваш акаунт не перебуває в цьому чаті. Спочатку вступіть до нього.")
 
 
 class ArgParser(argparse.ArgumentParser):
@@ -319,10 +319,10 @@ def build_parser():
 
 
 async def collect(uid, args, progress, st):
-    """Собирает юзернеймы; промежуточный результат хранит в st."""
+    """Збирає юзернейми; проміжний результат зберігає в st."""
     _, enc = get_user(uid)
     if not enc:
-        raise RuntimeError("Сначала войдите в аккаунт: /login")
+        raise RuntimeError("Спочатку увійдіть в акаунт: /login")
 
     client = TelegramClient(
         StringSession(fernet.decrypt(enc).decode()),
@@ -332,7 +332,7 @@ async def collect(uid, args, progress, st):
     try:
         if not await client.is_user_authorized():
             set_session(uid, None)
-            raise RuntimeError("Сессия недействительна. Войдите заново: /login")
+            raise RuntimeError("Сесія недійсна. Увійдіть заново: /login")
 
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=args.days)
@@ -379,7 +379,7 @@ async def collect(uid, args, progress, st):
             if seen % 500 == 0 and now - last_edit > 3:
                 last_edit = now
                 await progress(
-                    f"⏳ Просмотрено: {seen} | юзернеймов: {len(collected)}"
+                    f"⏳ Переглянуто: {seen} | юзернеймів: {len(collected)}"
                 )
 
         return title, seen, list(collected)
@@ -387,20 +387,20 @@ async def collect(uid, args, progress, st):
         await client.disconnect()
 
 
-# ---------- основные команды ----------
+# ---------- основні команди ----------
 HELP = (
-    "<b>Парсер юзернеймов из Telegram-чатов</b>\n\n"
-    "/login: войти в свой аккаунт (парсинг идёт от его имени)\n"
-    "/logout: выйти и удалить сессию\n"
-    "/buy: купить подписку\n"
-    "/status: статус подписки и аккаунта\n"
-    "/history: история оплат и ваша скидка\n"
-    "/ref: пригласить друга и получить дни подписки\n"
-    "/promo КОД: активировать промокод\n"
-    "\n<b>Парсинг:</b> просто пришлите ссылку на чат или @username, "
-    "настройки выберете кнопками.\n"
-    "Или вручную: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
-    "Аккаунт должен состоять в чате. Нельзя использовать результат для спама."
+    "<b>Парсер юзернеймів із Telegram-чатів</b>\n\n"
+    "/login: увійти у свій акаунт (парсинг іде від його імені)\n"
+    "/logout: вийти та видалити сесію\n"
+    "/buy: купити підписку\n"
+    "/status: статус підписки та акаунта\n"
+    "/history: історія оплат і ваша знижка\n"
+    "/ref: запросити друга й отримати дні підписки\n"
+    "/promo КОД: активувати промокод\n"
+    "\n<b>Парсинг:</b> просто надішліть посилання на чат або @username, "
+    "налаштування виберете кнопками.\n"
+    "Або вручну: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
+    "Акаунт має перебувати в чаті. Не можна використовувати результат для спаму."
 )
 
 
@@ -430,17 +430,17 @@ async def start(m: Message, command: CommandObject):
 async def status(m: Message):
     until, enc = get_user(m.from_user.id)
     if m.from_user.id in ADMIN_IDS:
-        sub = "безлимит (админ)"
+        sub = "безліміт (адмін)"
     else:
-        sub = f"до {fmt_date(until)}" if until > time.time() else "нет"
-    acc = "подключён" if enc else "не подключён"
-    text = f"Подписка: {sub}\nАккаунт: {acc}"
+        sub = f"до {fmt_date(until)}" if until > time.time() else "немає"
+    acc = "підключено" if enc else "не підключено"
+    text = f"Підписка: {sub}\nАкаунт: {acc}"
     pct = discount_for(m.from_user.id)
     if pct:
-        text += f"\nВаша скидка: {pct}%"
+        text += f"\nВаша знижка: {pct}%"
     nxt = next_loyalty(m.from_user.id)
     if nxt:
-        text += f"\nЕщё {nxt[0]} оплат(ы) до скидки {nxt[1]}%"
+        text += f"\nЩе {nxt[0]} оплат(и) до знижки {nxt[1]}%"
     await m.answer(text)
 
 
@@ -452,20 +452,20 @@ async def buy(m: Message):
     pct = discount_for(uid)
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text=f"{days} дней: {price_for(uid, key)} ⭐ (≈{uah_for(uid, key)} грн)",
+            text=f"{days} днів: {price_for(uid, key)} ⭐ (≈{uah_for(uid, key)} грн)",
             callback_data=f"buy:{key}",
         )]
         for key, (days, _) in PLANS.items()
     ] + ([[InlineKeyboardButton(
-        text="💳 Оплатить гривнами (monobank)", callback_data="uah"
+        text="💳 Оплатити гривнями (monobank)", callback_data="uah"
     )]] if MONO_ON else []))
-    text = "Выберите тариф:"
+    text = "Оберіть тариф:"
     if pct:
-        text = f"🎁 Ваша скидка: {pct}%\n\n" + text
+        text = f"🎁 Ваша знижка: {pct}%\n\n" + text
     nxt = next_loyalty(uid)
     if nxt:
-        text += f"\n\nЕщё {nxt[0]} оплат(ы) до скидки {nxt[1]}%"
-    text += "\nКнопки с ⭐: оплата в Telegram Stars."
+        text += f"\n\nЩе {nxt[0]} оплат(и) до знижки {nxt[1]}%"
+    text += "\nКнопки з ⭐: оплата в Telegram Stars."
     await m.answer(text, reply_markup=kb)
 
 
@@ -473,17 +473,17 @@ async def buy(m: Message):
 async def buy_plan(cb: CallbackQuery):
     key = cb.data.split(":", 1)[1]
     if key not in PLANS:
-        return await cb.answer("Неизвестный тариф", show_alert=True)
+        return await cb.answer("Невідомий тариф", show_alert=True)
     days = PLANS[key][0]
     price = price_for(cb.from_user.id, key)
     await bot.send_invoice(
         chat_id=cb.from_user.id,
-        title=f"Подписка на {days} дней",
-        description="Доступ к парсингу чатов через ваш аккаунт",
+        title=f"Підписка на {days} днів",
+        description="Доступ до парсингу чатів через ваш акаунт",
         payload=f"sub:{key}:{applied_promo(cb.from_user.id) or ''}",
         currency="XTR",
         provider_token="",
-        prices=[LabeledPrice(label=f"{days} дней", amount=price)],
+        prices=[LabeledPrice(label=f"{days} днів", amount=price)],
     )
     await cb.answer()
 
@@ -494,7 +494,7 @@ async def pre_checkout(q: PreCheckoutQuery):
     ok = key in PLANS and q.total_amount == price_for(q.from_user.id, key)
     await q.answer(
         ok=ok,
-        error_message=None if ok else "Тариф изменился, повторите /buy",
+        error_message=None if ok else "Тариф змінився, повторіть /buy",
     )
 
 
@@ -520,13 +520,13 @@ async def paid(m: Message):
     )
     db.commit()
     if not cur.rowcount:
-        return  # этот платёж уже учтён
+        return  # цей платіж уже враховано
     new = extend_sub(uid, days)
     consume_promo(uid, promo)
-    await m.answer(f"✅ Оплачено. Подписка активна до {fmt_date(new)}.")
+    await m.answer(f"✅ Оплачено. Підписка активна до {fmt_date(new)}.")
     note = f", промокод {promo}" if promo else ""
     await notify_admins(
-        f"💰 {name_of(uid)} купил {days} дней за {p.total_amount} ⭐{note}"
+        f"💰 {name_of(uid)} купив {days} днів за {p.total_amount} ⭐{note}"
     )
     await reward_referrer(uid)
 
@@ -538,12 +538,12 @@ async def grant(m: Message, command: CommandObject):
     try:
         uid, days = (int(x) for x in command.args.split())
     except Exception:
-        return await m.answer("/grant <user_id> <дней>")
+        return await m.answer("/grant <user_id> <днів>")
     new = extend_sub(uid, days)
-    await m.answer(f"Подписка {uid} до {fmt_date(new)}")
+    await m.answer(f"Підписка {uid} до {fmt_date(new)}")
 
 
-# ---------- вход в аккаунт ----------
+# ---------- вхід в акаунт ----------
 class Login(StatesGroup):
     phone = State()
     code = State()
@@ -563,7 +563,7 @@ async def drop_pending(uid):
 async def cancel(m: Message, state: FSMContext):
     await drop_pending(m.from_user.id)
     await state.clear()
-    await m.answer("Отменено.")
+    await m.answer("Скасовано.")
 
 
 @dp.message(Command("login"), PRIVATE)
@@ -571,10 +571,10 @@ async def login(m: Message, state: FSMContext):
     await drop_pending(m.from_user.id)
     await state.set_state(Login.phone)
     await m.answer(
-        "Вход выполняется в ваш аккаунт, сессия хранится на сервере "
-        "в зашифрованном виде. Выйти и удалить её можно командой /logout "
-        "(также можно завершить сеанс в Telegram: Настройки → Устройства).\n\n"
-        "Отправьте номер в формате +380XXXXXXXXX. Отмена: /cancel"
+        "Вхід виконується у ваш акаунт, сесія зберігається на сервері "
+        "в зашифрованому вигляді. Вийти й видалити її можна командою /logout "
+        "(також можна завершити сеанс у Telegram: Налаштування → Пристрої).\n\n"
+        "Надішліть номер у форматі +380XXXXXXXXX. Скасування: /cancel"
     )
 
 
@@ -587,22 +587,22 @@ async def got_phone(m: Message, state: FSMContext):
         sent = await client.send_code_request(phone)
     except PhoneNumberInvalidError:
         await client.disconnect()
-        return await m.answer("Неверный номер. Попробуйте ещё раз или /cancel.")
+        return await m.answer("Неправильний номер. Спробуйте ще раз або /cancel.")
     except FloodWaitError as e:
         await client.disconnect()
         await state.clear()
-        return await m.answer(f"Слишком много попыток, подождите {e.seconds} сек.")
+        return await m.answer(f"Забагато спроб, зачекайте {e.seconds} с.")
     except Exception as e:
         await client.disconnect()
         await state.clear()
-        return await m.answer(f"Ошибка: {e}")
+        return await m.answer(f"Помилка: {e}")
 
     pending_logins[m.from_user.id] = (client, phone, sent.phone_code_hash)
     await state.set_state(Login.code)
     await m.answer(
-        "Код отправлен в Telegram. Введите его <b>через дефисы</b>, например "
-        "<code>1-2-3-4-5</code>: если отправить код без разделителей, "
-        "Telegram аннулирует его.",
+        "Код надіслано в Telegram. Введіть його <b>через дефіси</b>, наприклад "
+        "<code>1-2-3-4-5</code>: якщо надіслати код без роздільників, "
+        "Telegram анулює його.",
         parse_mode="HTML",
     )
 
@@ -612,7 +612,7 @@ async def finish_login(m: Message, state: FSMContext, client):
     await client.disconnect()
     pending_logins.pop(m.from_user.id, None)
     await state.clear()
-    await m.answer("✅ Аккаунт подключён. Теперь доступна команда /parse.")
+    await m.answer("✅ Акаунт підключено. Тепер доступна команда /parse.")
 
 
 @dp.message(Login.code)
@@ -620,24 +620,24 @@ async def got_code(m: Message, state: FSMContext):
     item = pending_logins.get(m.from_user.id)
     if not item:
         await state.clear()
-        return await m.answer("Сессия входа устарела. Начните заново: /login")
+        return await m.answer("Сесія входу застаріла. Почніть заново: /login")
     client, phone, code_hash = item
     code = re.sub(r"\D", "", m.text or "")
     try:
         await client.sign_in(phone, code, phone_code_hash=code_hash)
     except SessionPasswordNeededError:
         await state.set_state(Login.password)
-        return await m.answer("Включена двухфакторная защита. Введите пароль 2FA:")
+        return await m.answer("Увімкнено двофакторний захист. Введіть пароль 2FA:")
     except PhoneCodeInvalidError:
-        return await m.answer("Неверный код. Попробуйте ещё раз.")
+        return await m.answer("Неправильний код. Спробуйте ще раз.")
     except PhoneCodeExpiredError:
         await drop_pending(m.from_user.id)
         await state.clear()
-        return await m.answer("Код истёк. Начните заново: /login")
+        return await m.answer("Код застарів. Почніть заново: /login")
     except Exception as e:
         await drop_pending(m.from_user.id)
         await state.clear()
-        return await m.answer(f"Ошибка: {e}")
+        return await m.answer(f"Помилка: {e}")
     await finish_login(m, state, client)
 
 
@@ -646,18 +646,18 @@ async def got_password(m: Message, state: FSMContext):
     item = pending_logins.get(m.from_user.id)
     if not item:
         await state.clear()
-        return await m.answer("Сессия входа устарела. Начните заново: /login")
+        return await m.answer("Сесія входу застаріла. Почніть заново: /login")
     client = item[0]
     try:
         await client.sign_in(password=m.text)
     except PasswordHashInvalidError:
-        return await m.answer("Неверный пароль. Попробуйте ещё раз.")
+        return await m.answer("Неправильний пароль. Спробуйте ще раз.")
     except Exception as e:
         await drop_pending(m.from_user.id)
         await state.clear()
-        return await m.answer(f"Ошибка: {e}")
+        return await m.answer(f"Помилка: {e}")
     try:
-        await m.delete()  # убираем пароль из чата
+        await m.delete()  # прибираємо пароль із чату
     except Exception:
         pass
     await finish_login(m, state, client)
@@ -672,43 +672,43 @@ async def logout(m: Message):
         )
         await client.connect()
         try:
-            await client.log_out()  # завершает сеанс на стороне Telegram
+            await client.log_out()  # завершує сеанс на боці Telegram
         except Exception:
             pass
         finally:
             await client.disconnect()
     set_session(m.from_user.id, None)
-    await m.answer("Вы вышли, сессия удалена.")
+    await m.answer("Ви вийшли, сесію видалено.")
 
 
 # ---------- парсинг ----------
-running = {}   # user_id -> asyncio.Task текущего парсинга
-wizard = {}    # user_id -> {"target": ..., "days": ...} пока выбирают кнопками
+running = {}   # user_id -> asyncio.Task поточного парсингу
+wizard = {}    # user_id -> {"target": ..., "days": ...} поки обирають кнопками
 
 LINK_RE = re.compile(r"^((https?://)?t\.me/\S+|@[A-Za-z0-9_]{4,})$")
-DAY_CHOICES = [("7 дней", 7), ("30 дней", 30), ("90 дней", 90), ("Всё время", 0)]
+DAY_CHOICES = [("7 днів", 7), ("30 днів", 30), ("90 днів", 90), ("Весь час", 0)]
 
 
 def period_text(days):
-    return "всё время" if days == 0 else f"{days} дней"
+    return "весь час" if days == 0 else f"{days} днів"
 
 
 def cancel_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="⛔ Остановить", callback_data="pcancel")
+        InlineKeyboardButton(text="⛔ Зупинити", callback_data="pcancel")
     ]])
 
 
 async def check_access(uid, chat_id):
-    """True, если можно парсить; иначе сам пишет пользователю причину."""
+    """True, якщо можна парсити; інакше сам пише користувачу причину."""
     if not has_sub(uid):
-        await bot.send_message(chat_id, "Нужна подписка: /buy")
+        await bot.send_message(chat_id, "Потрібна підписка: /buy")
         return False
     if not get_user(uid)[1]:
-        await bot.send_message(chat_id, "Сначала войдите в аккаунт: /login")
+        await bot.send_message(chat_id, "Спочатку увійдіть в акаунт: /login")
         return False
     if uid in busy_users:
-        await bot.send_message(chat_id, "⚠️ У вас уже идёт парсинг.")
+        await bot.send_message(chat_id, "⚠️ У вас уже йде парсинг.")
         return False
     return True
 
@@ -719,7 +719,7 @@ async def run_parse(chat_id, uid, args):
     busy_users.add(uid)
     st = {"title": args.target, "seen": 0, "names": {}}
     status_msg = await bot.send_message(
-        chat_id, "⏳ Жду очереди…", reply_markup=cancel_kb()
+        chat_id, "⏳ Чекаю черги…", reply_markup=cancel_kb()
     )
 
     async def progress(text):
@@ -745,7 +745,7 @@ async def run_parse(chat_id, uid, args):
             stopped = True
         except FloodWaitError as e:
             return await status_msg.edit_text(
-                f"Telegram просит подождать {e.seconds} сек.", reply_markup=None
+                f"Telegram просить зачекати {e.seconds} с.", reply_markup=None
             )
         except Exception as e:
             return await status_msg.edit_text(f"❌ {e}", reply_markup=None)
@@ -754,10 +754,10 @@ async def run_parse(chat_id, uid, args):
         busy_users.discard(uid)
 
     title, seen, names = st["title"], st["seen"], list(st["names"])
-    head = "⛔ Остановлено. " if stopped else ""
+    head = "⛔ Зупинено. " if stopped else ""
     if not names:
         return await status_msg.edit_text(
-            f"{head}Чат: {title}\nПросмотрено: {seen}. Юзернеймов не найдено.",
+            f"{head}Чат: {title}\nПереглянуто: {seen}. Юзернеймів не знайдено.",
             reply_markup=None,
         )
 
@@ -765,14 +765,14 @@ async def run_parse(chat_id, uid, args):
         "\n".join(names).encode("utf-8"),
         f"usernames_{sanitize_filename(title)}.txt",
     )
-    note = "\n(частичный результат, парсинг остановлен)" if stopped else ""
+    note = "\n(частковий результат, парсинг зупинено)" if stopped else ""
     await bot.send_document(
         chat_id, file,
-        caption=(f"Чат: {title}\nПросмотрено: {seen}\n"
-                 f"Юзернеймов: {len(names)}{note}"),
+        caption=(f"Чат: {title}\nПереглянуто: {seen}\n"
+                 f"Юзернеймів: {len(names)}{note}"),
     )
     await status_msg.edit_text(
-        "⛔ Остановлено" if stopped else "✅ Готово", reply_markup=None
+        "⛔ Зупинено" if stopped else "✅ Готово", reply_markup=None
     )
 
 
@@ -780,9 +780,9 @@ async def run_parse(chat_id, uid, args):
 async def parse_cancel(cb: CallbackQuery):
     task = running.get(cb.from_user.id)
     if not task or task.done():
-        return await cb.answer("Парсинг уже завершён")
+        return await cb.answer("Парсинг уже завершено")
     task.cancel()
-    await cb.answer("Останавливаю…")
+    await cb.answer("Зупиняю…")
 
 
 async def start_wizard(m: Message, target):
@@ -795,10 +795,10 @@ async def start_wizard(m: Message, target):
          for t, d in DAY_CHOICES[:2]],
         [InlineKeyboardButton(text=t, callback_data=f"pd:{d}")
          for t, d in DAY_CHOICES[2:]],
-        [InlineKeyboardButton(text="✖️ Отмена", callback_data="pw:x")],
+        [InlineKeyboardButton(text="✖️ Скасувати", callback_data="pw:x")],
     ])
     await m.answer(
-        f"Чат: {target}\n\nЗа какой период собрать юзернеймы?",
+        f"Чат: {target}\n\nЗа який період зібрати юзернейми?",
         reply_markup=kb, disable_web_page_preview=True,
     )
 
@@ -807,16 +807,16 @@ async def start_wizard(m: Message, target):
 async def wizard_days(cb: CallbackQuery):
     w = wizard.get(cb.from_user.id)
     if not w:
-        return await cb.answer("Пришлите ссылку на чат заново", show_alert=True)
+        return await cb.answer("Надішліть посилання на чат заново", show_alert=True)
     w["days"] = int(cb.data.split(":", 1)[1])
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, убрать", callback_data="pa:1"),
-         InlineKeyboardButton(text="Нет, оставить", callback_data="pa:0")],
-        [InlineKeyboardButton(text="✖️ Отмена", callback_data="pw:x")],
+        [InlineKeyboardButton(text="Так, прибрати", callback_data="pa:1"),
+         InlineKeyboardButton(text="Ні, залишити", callback_data="pa:0")],
+        [InlineKeyboardButton(text="✖️ Скасувати", callback_data="pw:x")],
     ])
     await cb.message.edit_text(
-        f"Чат: {w['target']}\nПериод: {period_text(w['days'])}\n\n"
-        "Убрать админов чата из списка?",
+        f"Чат: {w['target']}\nПеріод: {period_text(w['days'])}\n\n"
+        "Прибрати адмінів чату зі списку?",
         reply_markup=kb, disable_web_page_preview=True,
     )
     await cb.answer()
@@ -827,15 +827,15 @@ async def wizard_admins(cb: CallbackQuery):
     uid = cb.from_user.id
     w = wizard.pop(uid, None)
     if not w or "days" not in w:
-        return await cb.answer("Пришлите ссылку на чат заново", show_alert=True)
+        return await cb.answer("Надішліть посилання на чат заново", show_alert=True)
     remove_admins = cb.data == "pa:1"
     args = argparse.Namespace(
         target=w["target"], days=w["days"], limit=0,
         keep_admins=not remove_admins, keep_bots=False,
     )
     await cb.message.edit_text(
-        f"Чат: {w['target']}\nПериод: {period_text(w['days'])}\n"
-        f"Админы: {'убираем' if remove_admins else 'оставляем'}",
+        f"Чат: {w['target']}\nПеріод: {period_text(w['days'])}\n"
+        f"Адміни: {'прибираємо' if remove_admins else 'залишаємо'}",
         reply_markup=None, disable_web_page_preview=True,
     )
     await cb.answer()
@@ -845,7 +845,7 @@ async def wizard_admins(cb: CallbackQuery):
 @dp.callback_query(F.data == "pw:x")
 async def wizard_cancel(cb: CallbackQuery):
     wizard.pop(cb.from_user.id, None)
-    await cb.message.edit_text("Отменено.", reply_markup=None)
+    await cb.message.edit_text("Скасовано.", reply_markup=None)
     await cb.answer()
 
 
@@ -854,10 +854,10 @@ async def parse(m: Message, command: CommandObject):
     raw = (command.args or "").strip()
     if not raw:
         return await m.answer(
-            "Пришлите ссылку на чат (t.me/…) или @username, "
-            "и я спрошу настройки кнопками."
+            "Надішліть посилання на чат (t.me/…) або @username, "
+            "і я запитаю налаштування кнопками."
         )
-    # только ссылка — спрашиваем кнопками; с ключами — запускаем сразу
+    # тільки посилання — питаємо кнопками; з ключами — запускаємо одразу
     if " " not in raw:
         return await start_wizard(m, raw)
     try:
@@ -872,9 +872,9 @@ async def link_sent(m: Message):
     await start_wizard(m, m.text.strip())
 
 
-# ---------- общие помощники ----------
+# ---------- загальні помічники ----------
 def touch_user(u):
-    """Создаёт запись пользователя и запоминает его username."""
+    """Створює запис користувача й запам'ятовує його username."""
     db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (u.id,))
     db.execute("UPDATE users SET uname=? WHERE user_id=?", (u.username, u.id))
     db.commit()
@@ -894,11 +894,11 @@ async def notify_admins(text):
         try:
             await bot.send_message(admin, text)
         except Exception as e:
-            logging.warning("Не удалось уведомить админа %s: %s", admin, e)
+            logging.warning("Не вдалося сповістити адміна %s: %s", admin, e)
 
 
 async def reward_referrer(uid):
-    """+REF_DAYS дней пригласившему, один раз за каждого приглашённого."""
+    """+REF_DAYS днів тому, хто запросив, один раз за кожного запрошеного."""
     row = db.execute(
         "SELECT referrer, ref_rewarded FROM users WHERE user_id=?", (uid,)
     ).fetchone()
@@ -911,15 +911,15 @@ async def reward_referrer(uid):
     try:
         await bot.send_message(
             referrer,
-            f"🎉 Ваш приглашённый оплатил подписку! "
-            f"Вам +{REF_DAYS} дней, подписка до {fmt_date(new)}.",
+            f"🎉 Ваш запрошений оплатив підписку! "
+            f"Вам +{REF_DAYS} днів, підписка до {fmt_date(new)}.",
         )
     except Exception:
         pass
 
 
 def plan_name(plan):
-    return f"{PLANS[plan][0]} дней" if plan in PLANS else "—"
+    return f"{PLANS[plan][0]} днів" if plan in PLANS else "—"
 
 
 def payment_lines(uid, limit=15):
@@ -949,23 +949,23 @@ async def bot_username():
     return _bot_username
 
 
-# ---------- для покупателей ----------
+# ---------- для покупців ----------
 @dp.message(Command("history"), PRIVATE)
 async def history(m: Message):
     uid = m.from_user.id
     touch_user(m.from_user)
     until, _ = get_user(uid)
     lines = payment_lines(uid)
-    text = "🧾 Ваши оплаты:\n" + ("\n".join(lines) if lines else "пока нет")
+    text = "🧾 Ваші оплати:\n" + ("\n".join(lines) if lines else "поки немає")
     if uid in ADMIN_IDS:
-        text += "\n\nПодписка: безлимит (админ)"
+        text += "\n\nПідписка: безліміт (адмін)"
     else:
-        sub = f"до {fmt_date(until)}" if until > time.time() else "нет"
-        text += f"\n\nПодписка: {sub}"
-    text += f"\nВаша скидка: {discount_for(uid)}%"
+        sub = f"до {fmt_date(until)}" if until > time.time() else "немає"
+        text += f"\n\nПідписка: {sub}"
+    text += f"\nВаша знижка: {discount_for(uid)}%"
     nxt = next_loyalty(uid)
     if nxt:
-        text += f"\nЕщё {nxt[0]} оплат(ы) до скидки {nxt[1]}%"
+        text += f"\nЩе {nxt[0]} оплат(и) до знижки {nxt[1]}%"
     await m.answer(text)
 
 
@@ -981,10 +981,10 @@ async def ref(m: Message):
         "SELECT COUNT(*) FROM users WHERE referrer=? AND ref_rewarded=1", (uid,)
     ).fetchone()[0]
     await m.answer(
-        f"🔗 Ваша ссылка:\n{link}\n\n"
-        f"За каждого приглашённого, который оплатит подписку, "
-        f"вы получите +{REF_DAYS} дней.\n\n"
-        f"Приглашено: {invited}\nОплатили: {paid_n}",
+        f"🔗 Ваше посилання:\n{link}\n\n"
+        f"За кожного запрошеного, який оплатить підписку, "
+        f"ви отримаєте +{REF_DAYS} днів.\n\n"
+        f"Запрошено: {invited}\nОплатили: {paid_n}",
         disable_web_page_preview=True,
     )
 
@@ -995,32 +995,32 @@ async def promo(m: Message, command: CommandObject):
     touch_user(m.from_user)
     code = (command.args or "").strip().upper()
     if not code:
-        return await m.answer("Использование: /promo КОД")
+        return await m.answer("Використання: /promo КОД")
     pct = promo_valid(code, uid)
     if not pct:
-        return await m.answer("Промокод недействителен, истёк или уже использован.")
+        return await m.answer("Промокод недійсний, закінчився або вже використаний.")
     db.execute("UPDATE users SET promo=? WHERE user_id=?", (code, uid))
     db.commit()
-    text = f"✅ Промокод {code} активирован: −{pct}% на следующую покупку. /buy"
+    text = f"✅ Промокод {code} активовано: −{pct}% на наступну покупку. /buy"
     base = base_discount(uid)
     if base >= pct:
-        text += (f"\nСейчас у вас уже есть скидка {base}%, она больше, "
-                 "поэтому промокод пока не применяется.")
+        text += (f"\nЗараз у вас уже є знижка {base}%, вона більша, "
+                 "тому промокод поки не застосовується.")
     await m.answer(text)
 
 
-# ---------- для админов ----------
+# ---------- для адмінів ----------
 ADMIN_HELP = (
-    "Команды админа:\n"
-    "/stats: доход и статистика\n"
-    "/top: топ-10 покупателей\n"
-    "/user <id или @username>: всё о пользователе\n"
-    "/backup: прислать копию базы\n"
-    "/grant <id> <дней>: выдать подписку\n"
-    "/newpromo КОД ПРОЦЕНТ [ЛИМИТ] [ДНЕЙ]: создать промокод\n"
-    "   (ЛИМИТ 0 = без лимита, ДНЕЙ 0 = бессрочно)\n"
-    "/promos: список промокодов\n"
-    "/delpromo КОД: удалить промокод"
+    "Команди адміна:\n"
+    "/stats: дохід і статистика\n"
+    "/top: топ-10 покупців\n"
+    "/user <id або @username>: усе про користувача\n"
+    "/backup: надіслати копію бази\n"
+    "/grant <id> <днів>: видати підписку\n"
+    "/newpromo КОД ВІДСОТОК [ЛІМІТ] [ДНІВ]: створити промокод\n"
+    "   (ЛІМІТ 0 = без ліміту, ДНІВ 0 = безстроково)\n"
+    "/promos: список промокодів\n"
+    "/delpromo КОД: видалити промокод"
 )
 
 
@@ -1039,8 +1039,8 @@ async def stats(m: Message):
         hour=0, minute=0, second=0, microsecond=0
     ).timestamp()
     lines = ["📊 Статистика\n"]
-    for title, since in (("Сегодня", day0), ("7 дней", now - 7 * 86400),
-                         ("30 дней", now - 30 * 86400), ("Всё время", 0)):
+    for title, since in (("Сьогодні", day0), ("7 днів", now - 7 * 86400),
+                         ("30 днів", now - 30 * 86400), ("Весь час", 0)):
         stars, n1 = db.execute(
             "SELECT COALESCE(SUM(stars),0), COUNT(*) FROM payments WHERE ts>=?",
             (since,),
@@ -1077,14 +1077,14 @@ async def stats(m: Message):
 
     lines += [
         "",
-        f"Пользователей: {users_n}",
-        f"Покупателей: {buyers}",
-        f"Активных подписок: {active}",
-        f"Популярный тариф: {plan_name(popular)}"
+        f"Користувачів: {users_n}",
+        f"Покупців: {buyers}",
+        f"Активних підписок: {active}",
+        f"Популярний тариф: {plan_name(popular)}"
         + (f" ({counts[popular]} покупок)" if popular else ""),
-        f"Заказов в грн ждут проверки: {pending}",
+        f"Замовлень у грн чекають перевірки: {pending}",
         "",
-        f"⭐ пересчитаны в грн по курсу {STAR_UAH} (STAR_UAH в .env).",
+        f"⭐ перераховано в грн за курсом {STAR_UAH} (STAR_UAH в .env).",
     ]
     await m.answer("\n".join(lines))
 
@@ -1104,16 +1104,16 @@ async def top(m: Message):
     ):
         totals.setdefault(uid, [0, 0])[1] = u or 0
     if not totals:
-        return await m.answer("Оплат пока нет.")
+        return await m.answer("Оплат поки немає.")
     ranked = sorted(
         totals.items(), key=lambda kv: kv[1][0] * STAR_UAH + kv[1][1], reverse=True
     )[:10]
-    lines = ["🏆 Топ-10 покупателей\n"]
+    lines = ["🏆 Топ-10 покупців\n"]
     for i, (uid, (s, u)) in enumerate(ranked, 1):
         lines.append(
             f"{i}. {name_of(uid)} ({uid}): {s} ⭐ + {u} грн "
             f"(≈{round(s * STAR_UAH) + u} грн), оплат: {paid_count(uid)}, "
-            f"скидка {discount_for(uid)}%"
+            f"знижка {discount_for(uid)}%"
         )
     await m.answer("\n".join(lines))
 
@@ -1124,7 +1124,7 @@ async def user_info(m: Message, command: CommandObject):
         return
     arg = (command.args or "").strip()
     if not arg:
-        return await m.answer("/user <id или @username>")
+        return await m.answer("/user <id або @username>")
     if arg.lstrip("-").isdigit():
         uid = int(arg)
     else:
@@ -1133,7 +1133,7 @@ async def user_info(m: Message, command: CommandObject):
             (arg.lstrip("@").lower(),),
         ).fetchone()
         if not row:
-            return await m.answer("Пользователь не найден в базе.")
+            return await m.answer("Користувача не знайдено в базі.")
         uid = row[0]
 
     row = db.execute(
@@ -1141,25 +1141,25 @@ async def user_info(m: Message, command: CommandObject):
         (uid,),
     ).fetchone()
     if not row:
-        return await m.answer("Пользователь не найден в базе.")
+        return await m.answer("Користувача не знайдено в базі.")
     until, session, referrer, promo_code = row
     invited = db.execute(
         "SELECT COUNT(*) FROM users WHERE referrer=?", (uid,)
     ).fetchone()[0]
-    sub = f"до {fmt_date(until)}" if until and until > time.time() else "нет"
+    sub = f"до {fmt_date(until)}" if until and until > time.time() else "немає"
     lines = [
         f"👤 {name_of(uid)} ({uid})",
-        f"Подписка: {sub}",
-        f"Аккаунт: {'подключён' if session else 'не подключён'}",
+        f"Підписка: {sub}",
+        f"Акаунт: {'підключено' if session else 'не підключено'}",
         f"Оплат: {paid_count(uid)}",
-        f"Скидка: {discount_for(uid)}%",
-        f"Активный промокод: {promo_code or 'нет'}",
-        f"Пригласил его: {name_of(referrer) if referrer else 'никто'}",
-        f"Пригласил сам: {invited}",
+        f"Знижка: {discount_for(uid)}%",
+        f"Активний промокод: {promo_code or 'немає'}",
+        f"Запросив його: {name_of(referrer) if referrer else 'ніхто'}",
+        f"Запросив сам: {invited}",
         "",
-        "Оплаты:",
+        "Оплати:",
     ]
-    lines += payment_lines(uid) or ["нет"]
+    lines += payment_lines(uid) or ["немає"]
     await m.answer("\n".join(lines))
 
 
@@ -1176,8 +1176,8 @@ async def backup(m: Message):
     try:
         await m.answer_document(
             FSInputFile(path),
-            caption=("Копия базы. Без ENCRYPT_KEY сессии в ней не расшифровать. "
-                     "Никому не пересылайте."),
+            caption=("Копія бази. Без ENCRYPT_KEY сесії в ній не розшифрувати. "
+                     "Нікому не пересилайте."),
         )
     finally:
         os.remove(path)
@@ -1197,9 +1197,9 @@ async def new_promo(m: Message, command: CommandObject):
             raise ValueError
     except (IndexError, ValueError):
         return await m.answer(
-            "/newpromo КОД ПРОЦЕНТ [ЛИМИТ] [ДНЕЙ]\n"
-            "Например: /newpromo SALE20 20 50 14\n"
-            "(20%, 50 активаций, действует 14 дней; 0 = без ограничения)"
+            "/newpromo КОД ВІДСОТОК [ЛІМІТ] [ДНІВ]\n"
+            "Наприклад: /newpromo SALE20 20 50 14\n"
+            "(20%, 50 активацій, діє 14 днів; 0 = без обмеження)"
         )
     until = int(time.time()) + days * 86400 if days > 0 else None
     db.execute(
@@ -1209,8 +1209,8 @@ async def new_promo(m: Message, command: CommandObject):
     db.commit()
     await m.answer(
         f"✅ Промокод {code}: −{pct}%, "
-        f"активаций: {uses if uses > 0 else 'без лимита'}, "
-        f"действует: {('до ' + fmt_date(until)) if until else 'бессрочно'}"
+        f"активацій: {uses if uses > 0 else 'без ліміту'}, "
+        f"діє: {('до ' + fmt_date(until)) if until else 'безстроково'}"
     )
 
 
@@ -1224,14 +1224,14 @@ async def list_promos(m: Message):
         "FROM promos p ORDER BY p.code"
     ).fetchall()
     if not rows:
-        return await m.answer("Промокодов нет. Создать: /newpromo")
-    lines = ["🎟 Промокоды\n"]
+        return await m.answer("Промокодів немає. Створити: /newpromo")
+    lines = ["🎟 Промокоди\n"]
     for code, pct, left, until, used in rows:
         left_s = "∞" if left is None else left
-        until_s = fmt_date(until) if until else "бессрочно"
-        expired = " (истёк)" if until and until < time.time() else ""
+        until_s = fmt_date(until) if until else "безстроково"
+        expired = " (закінчився)" if until and until < time.time() else ""
         lines.append(
-            f"{code}: −{pct}%, использован {used} раз, осталось {left_s}, "
+            f"{code}: −{pct}%, використано {used} разів, залишилось {left_s}, "
             f"до {until_s}{expired}"
         )
     await m.answer("\n".join(lines))
@@ -1244,10 +1244,10 @@ async def del_promo(m: Message, command: CommandObject):
     code = (command.args or "").strip().upper()
     cur = db.execute("DELETE FROM promos WHERE code=?", (code,))
     db.commit()
-    await m.answer("Удалён." if cur.rowcount else "Такого промокода нет.")
+    await m.answer("Видалено." if cur.rowcount else "Такого промокоду немає.")
 
 
-# ---------- напоминание об окончании подписки ----------
+# ---------- нагадування про закінчення підписки ----------
 _reminder_task = None
 
 
@@ -1267,8 +1267,8 @@ async def reminder_loop():
                     try:
                         await bot.send_message(
                             uid,
-                            f"⏰ Подписка заканчивается примерно через {hours} ч. "
-                            f"Продлить: /buy",
+                            f"⏰ Підписка закінчується приблизно за {hours} год. "
+                            f"Продовжити: /buy",
                         )
                     except Exception:
                         pass
@@ -1277,11 +1277,11 @@ async def reminder_loop():
                 )
             db.commit()
         except Exception:
-            logging.exception("Ошибка в напоминаниях")
+            logging.exception("Помилка в нагадуваннях")
         await asyncio.sleep(3600)
 
 
-# ---------- оплата гривнами (monobank) ----------
+# ---------- оплата гривнями (monobank) ----------
 class UahPay(StatesGroup):
     receipt = State()
 
@@ -1289,16 +1289,16 @@ class UahPay(StatesGroup):
 @dp.callback_query(F.data == "uah")
 async def uah_menu(cb: CallbackQuery):
     if not MONO_ON:
-        return await cb.answer("Оплата гривнами отключена", show_alert=True)
+        return await cb.answer("Оплату гривнями вимкнено", show_alert=True)
     uid = cb.from_user.id
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text=f"{days} дней: {uah_for(uid, key)} грн",
+            text=f"{days} днів: {uah_for(uid, key)} грн",
             callback_data=f"uah:{key}",
         )]
         for key, (days, _) in PLANS.items()
     ])
-    await cb.message.answer("Тариф для оплаты гривнами:", reply_markup=kb)
+    await cb.message.answer("Тариф для оплати гривнями:", reply_markup=kb)
     await cb.answer()
 
 
@@ -1306,7 +1306,7 @@ async def uah_menu(cb: CallbackQuery):
 async def uah_plan(cb: CallbackQuery, state: FSMContext):
     key = cb.data.split(":", 1)[1]
     if key not in PLANS or not MONO_ON:
-        return await cb.answer("Неизвестный тариф", show_alert=True)
+        return await cb.answer("Невідомий тариф", show_alert=True)
     uid = cb.from_user.id
     amount = uah_for(uid, key)
     cur = db.execute(
@@ -1321,15 +1321,15 @@ async def uah_plan(cb: CallbackQuery, state: FSMContext):
 
     where = []
     if MONO_CARD:
-        where.append(f"карта monobank: <code>{MONO_CARD}</code>")
+        where.append(f"картка monobank: <code>{MONO_CARD}</code>")
     if MONO_JAR:
         where.append(f"банка: {MONO_JAR}")
     await cb.message.answer(
-        f"Заказ <b>#{order}</b>: {PLANS[key][0]} дней за <b>{amount} грн</b>\n\n"
-        "Переведите сумму:\n" + "\n".join(where) + "\n\n"
-        f"В комментарии к переводу укажите: <code>P{order}</code>\n\n"
-        "После оплаты отправьте сюда скриншот квитанции. "
-        "Подписка включится после проверки. Отмена: /cancel",
+        f"Замовлення <b>#{order}</b>: {PLANS[key][0]} днів за <b>{amount} грн</b>\n\n"
+        "Переведіть суму:\n" + "\n".join(where) + "\n\n"
+        f"У коментарі до переказу вкажіть: <code>P{order}</code>\n\n"
+        "Після оплати надішліть сюди скриншот квитанції. "
+        "Підписка ввімкнеться після перевірки. Скасування: /cancel",
         parse_mode="HTML",
         disable_web_page_preview=True,
     )
@@ -1345,28 +1345,28 @@ async def uah_receipt(m: Message, state: FSMContext):
         "SELECT user_id, plan, uah, status FROM uah_payments WHERE id=?", (order,)
     ).fetchone()
     if not row or row[3] != "pending":
-        return await m.answer("Заказ не найден. Начните заново: /buy")
+        return await m.answer("Замовлення не знайдено. Почніть заново: /buy")
     uid, key, amount, _ = row
     who = f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"uok:{order}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"uno:{order}"),
+        InlineKeyboardButton(text="✅ Підтвердити", callback_data=f"uok:{order}"),
+        InlineKeyboardButton(text="❌ Відхилити", callback_data=f"uno:{order}"),
     ]])
-    caption = (f"💳 Оплата гривнами #{order}\n"
-               f"От: {who} (id {uid})\n"
-               f"Тариф: {PLANS[key][0]} дней, {amount} грн\n"
-               f"Комментарий должен быть: P{order}")
+    caption = (f"💳 Оплата гривнями #{order}\n"
+               f"Від: {who} (id {uid})\n"
+               f"Тариф: {PLANS[key][0]} днів, {amount} грн\n"
+               f"Коментар має бути: P{order}")
     for admin in ADMIN_IDS:
         try:
             await m.copy_to(admin, caption=caption, reply_markup=kb)
         except Exception as e:
-            logging.warning("Не удалось отправить чек админу %s: %s", admin, e)
-    await m.answer("Квитанция отправлена на проверку. Ожидайте подтверждения.")
+            logging.warning("Не вдалося надіслати чек адміну %s: %s", admin, e)
+    await m.answer("Квитанцію надіслано на перевірку. Очікуйте підтвердження.")
 
 
 @dp.message(UahPay.receipt)
 async def uah_receipt_wrong(m: Message):
-    await m.answer("Отправьте скриншот квитанции (фото или файл) или /cancel.")
+    await m.answer("Надішліть скриншот квитанції (фото або файл) або /cancel.")
 
 
 @dp.callback_query(F.data.startswith(("uok:", "uno:")))
@@ -1379,10 +1379,10 @@ async def uah_decide(cb: CallbackQuery):
         (int(order),),
     ).fetchone()
     if not row:
-        return await cb.answer("Заказ не найден", show_alert=True)
+        return await cb.answer("Замовлення не знайдено", show_alert=True)
     uid, key, status, promo = row
     if status != "pending":
-        return await cb.answer(f"Уже обработан: {status}", show_alert=True)
+        return await cb.answer(f"Уже оброблено: {status}", show_alert=True)
 
     if action == "uok":
         db.execute(
@@ -1392,14 +1392,14 @@ async def uah_decide(cb: CallbackQuery):
         db.commit()
         new = extend_sub(uid, PLANS[key][0])
         consume_promo(uid, promo)
-        mark = "✅ Подтверждено"
-        user_text = f"✅ Оплата #{order} подтверждена. Подписка активна до {fmt_date(new)}."
+        mark = "✅ Підтверджено"
+        user_text = f"✅ Оплату #{order} підтверджено. Підписка активна до {fmt_date(new)}."
     else:
         db.execute("UPDATE uah_payments SET status='rejected' WHERE id=?", (int(order),))
         db.commit()
-        mark = "❌ Отклонено"
-        user_text = (f"❌ Оплата #{order} не подтверждена. "
-                     "Если это ошибка, свяжитесь с администратором.")
+        mark = "❌ Відхилено"
+        user_text = (f"❌ Оплату #{order} не підтверджено. "
+                     "Якщо це помилка, зв'яжіться з адміністратором.")
 
     try:
         await bot.send_message(uid, user_text)
