@@ -1,3 +1,4 @@
-aiogram
+python-dotenv
+aiogram>=3
 telethon
 cryptography
