@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -318,7 +318,8 @@ def build_parser():
     return p
 
 
-async def collect(uid, args, progress):
+async def collect(uid, args, progress, st):
+    """Собирает юзернеймы; промежуточный результат хранит в st."""
     _, enc = get_user(uid)
     if not enc:
         raise RuntimeError("Сначала войдите в аккаунт: /login")
@@ -341,6 +342,7 @@ async def collect(uid, args, progress):
 
         entity = await resolve_entity(client, args.target)
         title = getattr(entity, "title", None) or args.target
+        st["title"] = title
 
         admin_ids = set()
         if not args.keep_admins:
@@ -352,7 +354,7 @@ async def collect(uid, args, progress):
             except ChatAdminRequiredError:
                 pass
 
-        collected = {}
+        collected = st.setdefault("names", {})
         seen = 0
         last_edit = 0.0
 
@@ -362,6 +364,7 @@ async def collect(uid, args, progress):
             if not msg.sender_id:
                 continue
             seen += 1
+            st["seen"] = seen
 
             if msg.sender_id not in admin_ids:
                 sender = msg.sender
@@ -394,7 +397,9 @@ HELP = (
     "/history: история оплат и ваша скидка\n"
     "/ref: пригласить друга и получить дни подписки\n"
     "/promo КОД: активировать промокод\n"
-    "/parse &lt;чат&gt; [--days 30] [--limit 0] [--keep-admins] [--keep-bots]\n\n"
+    "\n<b>Парсинг:</b> просто пришлите ссылку на чат или @username, "
+    "настройки выберете кнопками.\n"
+    "Или вручную: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
     "Аккаунт должен состоять в чате. Нельзя использовать результат для спама."
 )
 
@@ -677,61 +682,194 @@ async def logout(m: Message):
 
 
 # ---------- парсинг ----------
+running = {}   # user_id -> asyncio.Task текущего парсинга
+wizard = {}    # user_id -> {"target": ..., "days": ...} пока выбирают кнопками
+
+LINK_RE = re.compile(r"^((https?://)?t\.me/\S+|@[A-Za-z0-9_]{4,})$")
+DAY_CHOICES = [("7 дней", 7), ("30 дней", 30), ("90 дней", 90), ("Всё время", 0)]
+
+
+def period_text(days):
+    return "всё время" if days == 0 else f"{days} дней"
+
+
+def cancel_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⛔ Остановить", callback_data="pcancel")
+    ]])
+
+
+async def check_access(uid, chat_id):
+    """True, если можно парсить; иначе сам пишет пользователю причину."""
+    if not has_sub(uid):
+        await bot.send_message(chat_id, "Нужна подписка: /buy")
+        return False
+    if not get_user(uid)[1]:
+        await bot.send_message(chat_id, "Сначала войдите в аккаунт: /login")
+        return False
+    if uid in busy_users:
+        await bot.send_message(chat_id, "⚠️ У вас уже идёт парсинг.")
+        return False
+    return True
+
+
+async def run_parse(chat_id, uid, args):
+    if not await check_access(uid, chat_id):
+        return
+    busy_users.add(uid)
+    st = {"title": args.target, "seen": 0, "names": {}}
+    status_msg = await bot.send_message(
+        chat_id, "⏳ Жду очереди…", reply_markup=cancel_kb()
+    )
+
+    async def progress(text):
+        try:
+            await status_msg.edit_text(text, reply_markup=cancel_kb())
+        except Exception:
+            pass
+
+    async def job():
+        async with sem:
+            await progress("⏳ Запускаю…")
+            await collect(uid, args, progress, st)
+
+    task = asyncio.create_task(job())
+    running[uid] = task
+    stopped = False
+    try:
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+            stopped = True
+        except FloodWaitError as e:
+            return await status_msg.edit_text(
+                f"Telegram просит подождать {e.seconds} сек.", reply_markup=None
+            )
+        except Exception as e:
+            return await status_msg.edit_text(f"❌ {e}", reply_markup=None)
+    finally:
+        running.pop(uid, None)
+        busy_users.discard(uid)
+
+    title, seen, names = st["title"], st["seen"], list(st["names"])
+    head = "⛔ Остановлено. " if stopped else ""
+    if not names:
+        return await status_msg.edit_text(
+            f"{head}Чат: {title}\nПросмотрено: {seen}. Юзернеймов не найдено.",
+            reply_markup=None,
+        )
+
+    file = BufferedInputFile(
+        "\n".join(names).encode("utf-8"),
+        f"usernames_{sanitize_filename(title)}.txt",
+    )
+    note = "\n(частичный результат, парсинг остановлен)" if stopped else ""
+    await bot.send_document(
+        chat_id, file,
+        caption=(f"Чат: {title}\nПросмотрено: {seen}\n"
+                 f"Юзернеймов: {len(names)}{note}"),
+    )
+    await status_msg.edit_text(
+        "⛔ Остановлено" if stopped else "✅ Готово", reply_markup=None
+    )
+
+
+@dp.callback_query(F.data == "pcancel")
+async def parse_cancel(cb: CallbackQuery):
+    task = running.get(cb.from_user.id)
+    if not task or task.done():
+        return await cb.answer("Парсинг уже завершён")
+    task.cancel()
+    await cb.answer("Останавливаю…")
+
+
+async def start_wizard(m: Message, target):
+    uid = m.from_user.id
+    if not await check_access(uid, m.chat.id):
+        return
+    wizard[uid] = {"target": target}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=f"pd:{d}")
+         for t, d in DAY_CHOICES[:2]],
+        [InlineKeyboardButton(text=t, callback_data=f"pd:{d}")
+         for t, d in DAY_CHOICES[2:]],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="pw:x")],
+    ])
+    await m.answer(
+        f"Чат: {target}\n\nЗа какой период собрать юзернеймы?",
+        reply_markup=kb, disable_web_page_preview=True,
+    )
+
+
+@dp.callback_query(F.data.startswith("pd:"))
+async def wizard_days(cb: CallbackQuery):
+    w = wizard.get(cb.from_user.id)
+    if not w:
+        return await cb.answer("Пришлите ссылку на чат заново", show_alert=True)
+    w["days"] = int(cb.data.split(":", 1)[1])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Да, убрать", callback_data="pa:1"),
+         InlineKeyboardButton(text="Нет, оставить", callback_data="pa:0")],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="pw:x")],
+    ])
+    await cb.message.edit_text(
+        f"Чат: {w['target']}\nПериод: {period_text(w['days'])}\n\n"
+        "Убрать админов чата из списка?",
+        reply_markup=kb, disable_web_page_preview=True,
+    )
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("pa:"))
+async def wizard_admins(cb: CallbackQuery):
+    uid = cb.from_user.id
+    w = wizard.pop(uid, None)
+    if not w or "days" not in w:
+        return await cb.answer("Пришлите ссылку на чат заново", show_alert=True)
+    remove_admins = cb.data == "pa:1"
+    args = argparse.Namespace(
+        target=w["target"], days=w["days"], limit=0,
+        keep_admins=not remove_admins, keep_bots=False,
+    )
+    await cb.message.edit_text(
+        f"Чат: {w['target']}\nПериод: {period_text(w['days'])}\n"
+        f"Админы: {'убираем' if remove_admins else 'оставляем'}",
+        reply_markup=None, disable_web_page_preview=True,
+    )
+    await cb.answer()
+    await run_parse(cb.message.chat.id, uid, args)
+
+
+@dp.callback_query(F.data == "pw:x")
+async def wizard_cancel(cb: CallbackQuery):
+    wizard.pop(cb.from_user.id, None)
+    await cb.message.edit_text("Отменено.", reply_markup=None)
+    await cb.answer()
+
+
 @dp.message(Command("parse"), PRIVATE)
 async def parse(m: Message, command: CommandObject):
-    uid = m.from_user.id
-
-    if not has_sub(uid):
-        return await m.answer("Нужна подписка: /buy")
-    if not get_user(uid)[1]:
-        return await m.answer("Сначала войдите в аккаунт: /login")
-
+    raw = (command.args or "").strip()
+    if not raw:
+        return await m.answer(
+            "Пришлите ссылку на чат (t.me/…) или @username, "
+            "и я спрошу настройки кнопками."
+        )
+    # только ссылка — спрашиваем кнопками; с ключами — запускаем сразу
+    if " " not in raw:
+        return await start_wizard(m, raw)
     try:
-        args = build_parser().parse_args(shlex.split(command.args or ""))
+        args = build_parser().parse_args(shlex.split(raw))
     except ValueError as e:
         return await m.answer(f"❌ {e}\n\n{HELP}", parse_mode="HTML")
+    await run_parse(m.chat.id, m.from_user.id, args)
 
-    if uid in busy_users:
-        return await m.answer("⚠️ У вас уже идёт парсинг.")
 
-    busy_users.add(uid)
-    try:
-        status_msg = await m.answer("⏳ Жду очереди…")
-        async with sem:
-            await status_msg.edit_text("⏳ Запускаю…")
-
-            async def progress(text):
-                try:
-                    await status_msg.edit_text(text)
-                except Exception:
-                    pass
-
-            try:
-                title, seen, names = await collect(uid, args, progress)
-            except FloodWaitError as e:
-                return await status_msg.edit_text(
-                    f"Telegram просит подождать {e.seconds} сек."
-                )
-            except Exception as e:
-                return await status_msg.edit_text(f"❌ {e}")
-
-        if not names:
-            return await status_msg.edit_text(
-                f"Чат: {title}\nПросмотрено: {seen}. Юзернеймов не найдено."
-            )
-
-        file = BufferedInputFile(
-            "\n".join(names).encode("utf-8"),
-            f"usernames_{sanitize_filename(title)}.txt",
-        )
-        await m.answer_document(
-            file,
-            caption=(f"Чат: {title}\nПросмотрено: {seen}\n"
-                     f"Юзернеймов: {len(names)}"),
-        )
-        await status_msg.edit_text("✅ Готово")
-    finally:
-        busy_users.discard(uid)
+@dp.message(PRIVATE, StateFilter(None), F.text.regexp(LINK_RE))
+async def link_sent(m: Message):
+    await start_wizard(m, m.text.strip())
 
 
 # ---------- общие помощники ----------
