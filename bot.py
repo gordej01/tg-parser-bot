@@ -14,7 +14,7 @@ from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton,
+    BufferedInputFile, CallbackQuery, ErrorEvent, FSInputFile, InlineKeyboardButton,
     InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery,
 )
 from cryptography.fernet import Fernet
@@ -84,6 +84,9 @@ MONO_ON = bool(MONO_CARD or MONO_JAR)
 REF_DAYS = int(os.getenv("REF_DAYS", "7"))          # бонус за приглашённого
 STAR_UAH = float(os.getenv("STAR_UAH", "0.55"))     # примерно грн за 1 ⭐ (для /stats)
 
+TRIAL_MESSAGES = int(os.getenv("TRIAL_MESSAGES", "1000"))  # 0 = пробний вимкнено
+BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобекап вимкнено
+
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "50000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
 
@@ -121,6 +124,7 @@ add_column("users", "referrer", "INTEGER")
 add_column("users", "ref_rewarded", "INTEGER DEFAULT 0")
 add_column("users", "reminded_until", "INTEGER DEFAULT 0")
 add_column("users", "promo", "TEXT")
+add_column("users", "trial_used", "INTEGER DEFAULT 0")
 add_column("payments", "plan", "TEXT")
 add_column("uah_payments", "promo", "TEXT")
 db.executescript(
@@ -134,6 +138,7 @@ db.executescript(
         user_id INTEGER, target TEXT, title TEXT, days INTEGER,
         seen INTEGER DEFAULT 0, found INTEGER DEFAULT 0, ts INTEGER
     );
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS promo_uses(
         code TEXT, user_id INTEGER, ts INTEGER,
         PRIMARY KEY(code, user_id)
@@ -255,6 +260,16 @@ def next_loyalty(uid):
         if n < need and p > cur:
             return need - n, p
     return None
+
+
+def trial_available(uid):
+    """Один безкоштовний парсинг для тих, хто ще ніколи не мав підписки."""
+    if TRIAL_MESSAGES <= 0:
+        return False
+    row = db.execute(
+        "SELECT sub_until, trial_used FROM users WHERE user_id=?", (uid,)
+    ).fetchone()
+    return bool(row) and not row[0] and not row[1] and paid_count(uid) == 0
 
 
 def has_sub(uid):
@@ -405,7 +420,9 @@ HELP = (
     "\n<b>Парсинг:</b> просто надішліть посилання на чат або @username, "
     "налаштування оберете кнопками.\n"
     "Або вручну: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
-    "Акаунт має бути учасником чату. Не використовуйте результат для спаму."
+    + (f"\n🎁 Новим користувачам: один безкоштовний пробний парсинг "
+       f"(до {TRIAL_MESSAGES} повідомлень).\n" if TRIAL_MESSAGES > 0 else "")
+    + "Акаунт має бути учасником чату. Не використовуйте результат для спаму."
 )
 
 
@@ -440,6 +457,8 @@ async def status(m: Message):
         sub = f"до {fmt_date(until)}" if until > time.time() else "немає"
     acc = "підключено" if enc else "не підключено"
     text = f"Підписка: {sub}\nАкаунт: {acc}"
+    if m.from_user.id not in ADMIN_IDS and trial_available(m.from_user.id):
+        text += f"\n🎁 Доступний безкоштовний пробний парсинг (до {TRIAL_MESSAGES} повідомлень)"
     pct = discount_for(m.from_user.id)
     if pct:
         text += f"\nВаша знижка: {pct}%"
@@ -706,21 +725,29 @@ def cancel_kb():
 
 async def check_access(uid, chat_id):
     """True, если можно парсить; иначе сам пишет пользователю причину."""
+    mode = "sub"
     if not has_sub(uid):
-        await bot.send_message(chat_id, "Потрібна підписка: /buy")
-        return False
+        if trial_available(uid):
+            mode = "trial"
+        else:
+            await bot.send_message(chat_id, "Потрібна підписка: /buy")
+            return None
     if not get_user(uid)[1]:
         await bot.send_message(chat_id, "Спочатку увійдіть в акаунт: /login")
-        return False
+        return None
     if uid in busy_users:
         await bot.send_message(chat_id, "⚠️ У вас уже йде парсинг.")
-        return False
-    return True
+        return None
+    return mode
 
 
 async def run_parse(chat_id, uid, args):
-    if not await check_access(uid, chat_id):
+    mode = await check_access(uid, chat_id)
+    if not mode:
         return
+    trial = mode == "trial"
+    if trial:
+        args.limit = min(args.limit or TRIAL_MESSAGES, TRIAL_MESSAGES)
     busy_users.add(uid)
     st = {"title": args.target, "seen": 0, "names": {}}
     log_id = db.execute(
@@ -732,6 +759,7 @@ async def run_parse(chat_id, uid, args):
         await notify_admins(
             f"🔍 {name_of(uid)} ({uid}) парсить: {args.target}\n"
             f"Період: {period_text(args.days)}"
+            + (" (пробний)" if trial else "")
         )
     status_msg = await bot.send_message(
         chat_id, "⏳ Чекаю черги…", reply_markup=cancel_kb()
@@ -763,12 +791,21 @@ async def run_parse(chat_id, uid, args):
                 f"Telegram просить зачекати {e.seconds} сек.", reply_markup=None
             )
         except Exception as e:
+            if not isinstance(e, RuntimeError):  # RuntimeError: очікувані помилки
+                logging.exception("Помилка парсингу")
+                await notify_problem(
+                    f"parse:{type(e).__name__}",
+                    f"⚠️ Помилка парсингу у {name_of(uid)} ({uid}), "
+                    f"чат {args.target}:\n{type(e).__name__}: {e}",
+                )
             return await status_msg.edit_text(f"❌ {e}", reply_markup=None)
     finally:
         running.pop(uid, None)
         busy_users.discard(uid)
 
     title, seen, names = st["title"], st["seen"], list(st["names"])
+    if trial:
+        db.execute("UPDATE users SET trial_used=1 WHERE user_id=?", (uid,))
     db.execute(
         "UPDATE parse_log SET title=?, seen=?, found=? WHERE id=?",
         (title, seen, len(names), log_id),
@@ -786,6 +823,9 @@ async def run_parse(chat_id, uid, args):
         f"usernames_{sanitize_filename(title)}.txt",
     )
     note = "\n(частковий результат, парсинг зупинено)" if stopped else ""
+    if trial:
+        note += (f"\n\n🎁 Пробний парсинг: перші {TRIAL_MESSAGES} повідомлень. "
+                 "Повний доступ: /buy")
     await bot.send_document(
         chat_id, file,
         caption=(f"Чат: {title}\nПереглянуто: {seen}\n"
@@ -1036,7 +1076,7 @@ ADMIN_HELP = (
     "/top: топ-10 покупців\n"
     "/user <id або @username>: усе про користувача\n"
     "/parses [id або @username]: хто і що парсив\n"
-    "/backup: надіслати копію бази\n"
+    "/backup: надіслати копію бази зараз (автоматично раз на добу)\n"
     "/grant <id> <днів>: видати підписку\n"
     "/newpromo КОД ВІДСОТОК [ЛІМІТ] [ДНІВ]: створити промокод\n"
     "   (ЛІМІТ 0 = без ліміту, ДНІВ 0 = безстроково)\n"
@@ -1222,20 +1262,11 @@ async def parses(m: Message, command: CommandObject):
 async def backup(m: Message):
     if not is_admin(m):
         return
-    path = f"backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.db"
-    dst = sqlite3.connect(path)
-    try:
-        db.backup(dst)
-    finally:
-        dst.close()
-    try:
-        await m.answer_document(
-            FSInputFile(path),
-            caption=("Копія бази. Без ENCRYPT_KEY сесії в ній не розшифрувати. "
-                     "Нікому не пересилайте."),
-        )
-    finally:
-        os.remove(path)
+    await send_backup(
+        [m.chat.id],
+        "Копія бази. Без ENCRYPT_KEY сесії в ній не розшифрувати. "
+        "Нікому не пересилайте.",
+    )
 
 
 @dp.message(Command("newpromo"), PRIVATE)
@@ -1302,6 +1333,84 @@ async def del_promo(m: Message, command: CommandObject):
     await m.answer("Видалено." if cur.rowcount else "Такого промокоду немає.")
 
 
+# ---------- автобекап, пробний період, сповіщення про проблеми ----------
+_last_problem = {}
+
+
+async def notify_problem(key, text, every=600):
+    """Сповіщає адмінів про проблему, не частіше ніж раз на `every` секунд."""
+    now = time.time()
+    if now - _last_problem.get(key, 0) < every:
+        return
+    _last_problem[key] = now
+    await notify_admins(text)
+
+
+@dp.errors()
+async def on_error(event: ErrorEvent):
+    logging.exception("Необроблена помилка: %s", event.exception)
+    await notify_problem(
+        f"upd:{type(event.exception).__name__}",
+        f"⚠️ Помилка бота: {type(event.exception).__name__}: {event.exception}",
+    )
+    return True
+
+
+def meta_get(k, default=None):
+    row = db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return row[0] if row else default
+
+
+def meta_set(k, v):
+    db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?,?)", (k, str(v)))
+    db.commit()
+
+
+async def send_backup(chat_ids, caption):
+    path = f"backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.db"
+    dst = sqlite3.connect(path)
+    try:
+        db.backup(dst)
+    finally:
+        dst.close()
+    try:
+        for cid in chat_ids:
+            try:
+                await bot.send_document(cid, FSInputFile(path), caption=caption)
+            except Exception as e:
+                logging.warning("Бекап не надіслано %s: %s", cid, e)
+    finally:
+        os.remove(path)
+
+
+async def backup_loop():
+    if BACKUP_HOURS <= 0:
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            last = float(meta_get("last_backup", 0))
+            if time.time() - last >= BACKUP_HOURS * 3600:
+                await send_backup(
+                    ADMIN_IDS,
+                    "💾 Автобекап бази. Без ENCRYPT_KEY сесії не розшифрувати. "
+                    "Нікому не пересилайте.",
+                )
+                meta_set("last_backup", int(time.time()))
+        except Exception as e:
+            logging.exception("Помилка автобекапу")
+            await notify_problem("backup", f"⚠️ Автобекап не вдався: {e}")
+        await asyncio.sleep(600)
+
+
+async def startup_notice():
+    await asyncio.sleep(3)
+    await notify_admins(
+        "🟢 Бот запущено. Якщо ви бачите це повідомлення часто, "
+        "бот падає й перезапускається: перевірте `journalctl -u tgbot -n 50`."
+    )
+
+
 # ---------- напоминание об окончании подписки ----------
 _reminder_task = None
 
@@ -1333,6 +1442,7 @@ async def reminder_loop():
             db.commit()
         except Exception:
             logging.exception("Помилка в нагадуваннях")
+            await notify_problem("reminders", "⚠️ Збій у нагадуваннях про підписку, дивіться лог.")
         await asyncio.sleep(3600)
 
 
@@ -1472,8 +1582,10 @@ async def uah_decide(cb: CallbackQuery):
 
 
 async def main():
-    global _reminder_task
+    global _reminder_task, _backup_task, _startup_task
     _reminder_task = asyncio.create_task(reminder_loop())
+    _backup_task = asyncio.create_task(backup_loop())
+    _startup_task = asyncio.create_task(startup_notice())
     await dp.start_polling(bot)
 
 
