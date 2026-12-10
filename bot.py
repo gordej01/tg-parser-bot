@@ -87,7 +87,7 @@ STAR_UAH = float(os.getenv("STAR_UAH", "0.55"))     # примерно грн з
 TRIAL_MESSAGES = int(os.getenv("TRIAL_MESSAGES", "1000"))  # 0 = пробний вимкнено
 BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобекап вимкнено
 
-MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "50000"))
+MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
 
 # ---------- база ----------
