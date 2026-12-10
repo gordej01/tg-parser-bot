@@ -1,5 +1,8 @@
 import argparse
 import asyncio
+import csv
+import html
+import io
 import logging
 import os
 import re
@@ -8,6 +11,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, StateFilter
@@ -21,13 +25,15 @@ from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.errors import (
-    ChatAdminRequiredError, FloodWaitError, PasswordHashInvalidError,
-    PhoneCodeExpiredError, PhoneCodeInvalidError, PhoneNumberInvalidError,
-    SessionPasswordNeededError,
+    ChatAdminRequiredError, FloodWaitError, MsgIdInvalidError,
+    PasswordHashInvalidError, PhoneCodeExpiredError, PhoneCodeInvalidError,
+    PhoneNumberInvalidError, SessionPasswordNeededError,
 )
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import CheckChatInviteRequest
-from telethon.tl.types import ChannelParticipantsAdmins, ChatInviteAlready
+from telethon.tl.types import (
+    ChannelParticipantsAdmins, ChatInviteAlready, PeerChannel, User,
+)
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -90,6 +96,13 @@ BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобек
 
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
+
+# часовой пояс для статистики по часам
+TZ_NAME = os.getenv("STATS_TZ", "Europe/Kyiv")
+try:
+    TZ = ZoneInfo(TZ_NAME)
+except Exception:  # нет tzdata (Windows): pip install tzdata
+    TZ, TZ_NAME = timezone.utc, "UTC"
 
 # ---------- база ----------
 db = sqlite3.connect("service.db")
@@ -323,7 +336,29 @@ def sanitize_filename(name):
     return re.sub(r'[\\/*?:"<>|]', "", name).strip() or "chat"
 
 
+# ссылка на пост: t.me/channel/123 или t.me/c/1234567890/123
+POST_RE = re.compile(
+    r"^(?:https?://)?t\.me/(?:c/(\d+)|([A-Za-z0-9_]{4,}))/(\d+)(?:\?.*)?$"
+)
+
+
+def parse_post_link(target):
+    """-> (канал: int | username, id поста) или None."""
+    m = POST_RE.match((target or "").strip())
+    if not m or m.group(2) == "joinchat":
+        return None
+    cid, uname, mid = m.groups()
+    return (int(cid) if cid else uname), int(mid)
+
+
 async def resolve_entity(client, target):
+    post = parse_post_link(target)
+    if post:
+        peer = post[0]
+        if isinstance(peer, int):  # приватный канал: нужен кэш диалогов
+            await client.get_dialogs()
+            return await client.get_entity(PeerChannel(peer))
+        return await client.get_entity(peer)
     h = invite_hash(target)
     if not h:
         return await client.get_entity(normalize(target))
@@ -348,8 +383,74 @@ def build_parser():
     return p
 
 
+# ---------- статистика чату ----------
+def display_name(s):
+    if getattr(s, "username", None):
+        return f"@{s.username}"
+    name = " ".join(x for x in (s.first_name, s.last_name) if x)
+    return name or f"id {s.id}"
+
+
+def spark(hours):
+    mx = max(hours) or 1
+    return "".join(
+        "·" if v == 0 else "▁▂▃▄▅▆▇█"[round(v / mx * 7)] for v in hours
+    )
+
+
+last_stats = {}  # user_id -> результат последнего парсинга (в памяти)
+STATS_KB = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text="📊 Статистика чату", callback_data="stats:show")
+]])
+
+
+def stats_text(s):
+    esc, total = html.escape, s["total"]
+    lines = [
+        f"📊 <b>Статистика: {esc(s['title'])}</b>",
+        f"Період: {s['period']}",
+        f"Повідомлень враховано: {total}, авторів: {len(s['ranked'])}",
+        "",
+        "🏆 <b>Топ-10 активних</b>",
+    ]
+    for i, (name, c) in enumerate(s["ranked"][:10], 1):
+        lines.append(f"{i}. {esc(name)}: {c} ({c * 100 / total:.1f}%)")
+    hours = s["hours"]
+    peak = [h for h in sorted(range(24), key=lambda h: -hours[h])[:3] if hours[h]]
+    lines += [
+        "",
+        f"🕒 <b>Активність по годинах</b> ({TZ_NAME})",
+        "<pre>" + spark(hours) + "\n0     6     12    18  22</pre>",
+        "Пік: " + ", ".join(f"{h:02d}:00–{(h + 1) % 24:02d}:00" for h in peak),
+    ]
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data == "stats:show")
+async def stats_show(cb: CallbackQuery):
+    s = last_stats.get(cb.from_user.id)
+    if not s:
+        return await cb.answer("Дані застаріли, запустіть парсинг заново", show_alert=True)
+    await cb.answer()
+    chat_id = cb.message.chat.id
+    await bot.send_message(chat_id, stats_text(s), parse_mode="HTML")
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["place", "user", "messages", "percent"])
+    for i, (name, c) in enumerate(s["ranked"], 1):
+        w.writerow([i, name, c, round(c * 100 / s["total"], 2)])
+    await bot.send_document(
+        chat_id,
+        BufferedInputFile(
+            buf.getvalue().encode("utf-8-sig"),
+            f"top_{sanitize_filename(s['title'])}.csv",
+        ),
+        caption="Повний рейтинг авторів",
+    )
+
+
 async def collect(uid, args, progress, st):
-    """Собирает юзернеймы; промежуточный результат хранит в st."""
+    """Собирает юзернеймы и статистику; промежуточный результат хранит в st."""
     _, enc = get_user(uid)
     if not enc:
         raise RuntimeError("Спочатку увійдіть в акаунт: /login")
@@ -370,8 +471,11 @@ async def collect(uid, args, progress, st):
         )
         limit = min(args.limit or MAX_MESSAGES, MAX_MESSAGES)
 
+        post = parse_post_link(args.target)
         entity = await resolve_entity(client, args.target)
         title = getattr(entity, "title", None) or args.target
+        if post:
+            title = f"{title}, пост {post[1]}"
         st["title"] = title
 
         admin_ids = set()
@@ -385,32 +489,44 @@ async def collect(uid, args, progress, st):
                 pass
 
         collected = st.setdefault("names", {})
+        cs = st.setdefault(
+            "chat_stats", {"users": {}, "hours": [0] * 24, "total": 0}
+        )
         seen = 0
         last_edit = 0.0
+        kw = {"reply_to": post[1]} if post else {}  # комментарии под постом
 
-        async for msg in client.iter_messages(entity, limit=limit):
-            if cutoff and msg.date < cutoff:
-                break
-            if not msg.sender_id:
-                continue
-            seen += 1
-            st["seen"] = seen
+        try:
+            async for msg in client.iter_messages(entity, limit=limit, **kw):
+                if cutoff and msg.date < cutoff:
+                    break
+                if not msg.sender_id:
+                    continue
+                seen += 1
+                st["seen"] = seen
 
-            if msg.sender_id not in admin_ids:
-                sender = msg.sender
-                if sender is not None and (
-                    args.keep_bots or not getattr(sender, "bot", False)
-                ):
-                    username = getattr(sender, "username", None)
-                    if username:
-                        collected.setdefault(f"@{username}", None)
+                if msg.sender_id not in admin_ids:
+                    sender = msg.sender
+                    if isinstance(sender, User) and (
+                        args.keep_bots or not sender.bot
+                    ):
+                        if sender.username:
+                            collected.setdefault(f"@{sender.username}", None)
+                        rec = cs["users"].setdefault(
+                            sender.id, [0, display_name(sender)]
+                        )
+                        rec[0] += 1
+                        cs["hours"][msg.date.astimezone(TZ).hour] += 1
+                        cs["total"] += 1
 
-            now = time.monotonic()
-            if seen % 500 == 0 and now - last_edit > 3:
-                last_edit = now
-                await progress(
-                    f"⏳ Переглянуто: {seen} | юзернеймів: {len(collected)}"
-                )
+                now = time.monotonic()
+                if seen % 500 == 0 and now - last_edit > 3:
+                    last_edit = now
+                    await progress(
+                        f"⏳ Переглянуто: {seen} | юзернеймів: {len(collected)}"
+                    )
+        except MsgIdInvalidError:
+            raise RuntimeError("Під цим постом немає коментарів, або пост не знайдено.")
 
         return title, seen, list(collected)
     finally:
@@ -420,6 +536,7 @@ async def collect(uid, args, progress, st):
 # ---------- основные команды ----------
 HELP = (
     "<b>Парсер юзернеймів із Telegram-чатів</b>\n\n"
+    "/menu: особистий кабінет\n"
     "/login: увійти у свій акаунт (парсинг іде від його імені)\n"
     "/logout: вийти та видалити сесію\n"
     "/buy: купити підписку\n"
@@ -431,6 +548,9 @@ HELP = (
     "/support: звернутися в підтримку\n"
     "\n<b>Парсинг:</b> просто надішліть посилання на чат або @username, "
     "налаштування оберете кнопками.\n"
+    "Щоб зібрати тих, хто коментує пост каналу, надішліть посилання на пост "
+    "(t.me/канал/123).\n"
+    "Після парсингу доступна кнопка «📊 Статистика чату»: топ активних і години піку.\n"
     "Або вручну: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
     + (f"\n🎁 Новим користувачам: один безкоштовний пробний парсинг "
        f"(до {TRIAL_MESSAGES} повідомлень).\n" if TRIAL_MESSAGES > 0 else "")
@@ -461,6 +581,7 @@ async def start(m: Message, command: CommandObject):
         return await m.answer(HELP, parse_mode="HTML")
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Тарифи та оплата", callback_data="go:buy")],
+        [InlineKeyboardButton(text="👤 Кабінет", callback_data="go:menu")],
         [InlineKeyboardButton(text="❓ Як це працює", callback_data="go:faq"),
          InlineKeyboardButton(text="📋 Команди", callback_data="go:help")],
     ])
@@ -475,6 +596,8 @@ def welcome_text():
         "",
         "• парсинг тих, хто писав у чаті: публічні групи та приватні "
         "за посиланням-запрошенням",
+        "• коментатори під постом каналу: надішліть посилання на пост",
+        "• статистика чату: топ активних і години піку",
         "• період і фільтр адмінів обираєте кнопками",
         "• парсинг іде з вашого акаунта, сесія зберігається зашифрованою",
         "• результат файлом .txt, а довгий парсинг можна зупинити й забрати "
@@ -504,27 +627,130 @@ async def go(cb: CallbackQuery):
         await bot.send_message(chat_id, FAQ)
     elif what == "help":
         await bot.send_message(chat_id, HELP, parse_mode="HTML")
+    elif what == "menu":
+        touch_user(cb.from_user)
+        await bot.send_message(
+            chat_id, cabinet_text(cb.from_user.id),
+            reply_markup=cabinet_kb(cb.from_user.id),
+        )
     await cb.answer()
 
 
-@dp.message(Command("status"), PRIVATE)
-async def status(m: Message):
-    until, enc = get_user(m.from_user.id)
-    if m.from_user.id in ADMIN_IDS:
+def status_text(uid):
+    until, enc = get_user(uid)
+    if uid in ADMIN_IDS:
         sub = "безліміт (адмін)"
     else:
         sub = f"до {fmt_date(until)}" if until > time.time() else "немає"
     acc = "підключено" if enc else "не підключено"
     text = f"Підписка: {sub}\nАкаунт: {acc}"
-    if m.from_user.id not in ADMIN_IDS and trial_available(m.from_user.id):
+    if uid not in ADMIN_IDS and trial_available(uid):
         text += f"\n🎁 Доступний безкоштовний пробний парсинг (до {TRIAL_MESSAGES} повідомлень)"
-    pct = discount_for(m.from_user.id)
+    pct = discount_for(uid)
     if pct:
         text += f"\nВаша знижка: {pct}%"
-    nxt = next_loyalty(m.from_user.id)
+    nxt = next_loyalty(uid)
     if nxt:
         text += f"\nЩе {nxt[0]} оплат(и) до знижки {nxt[1]}%"
-    await m.answer(text)
+    return text
+
+
+@dp.message(Command("status"), PRIVATE)
+async def status(m: Message):
+    await m.answer(status_text(m.from_user.id))
+
+
+# ---------- особистий кабінет ----------
+def cabinet_text(uid):
+    n = db.execute(
+        "SELECT COUNT(*) FROM parse_log WHERE user_id=?", (uid,)
+    ).fetchone()[0]
+    return f"👤 Особистий кабінет\n\n{status_text(uid)}\nПарсингів виконано: {n}"
+
+
+def cabinet_kb(uid):
+    _, enc = get_user(uid)
+    acc = (
+        [InlineKeyboardButton(text="🔄 Перепідключити", callback_data="cab:login"),
+         InlineKeyboardButton(text="🚪 Вийти", callback_data="cab:logout")]
+        if enc else
+        [InlineKeyboardButton(text="🔑 Увійти в акаунт", callback_data="cab:login")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Купити / продовжити", callback_data="go:buy")],
+        acc,
+        [InlineKeyboardButton(text="🧾 Оплати", callback_data="cab:history"),
+         InlineKeyboardButton(text="🔍 Мої парсинги", callback_data="cab:parses")],
+        [InlineKeyboardButton(text="🔗 Запросити друга", callback_data="cab:ref"),
+         InlineKeyboardButton(text="🎟 Промокод", callback_data="cab:promo")],
+        [InlineKeyboardButton(text="❓ FAQ", callback_data="go:faq")],
+    ])
+
+
+def my_parses_text(uid, limit=5):
+    rows = db.execute(
+        "SELECT title, days, found, seen, ts FROM parse_log "
+        "WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit)
+    ).fetchall()
+    if not rows:
+        return "Парсингів поки немає."
+    return "🔍 Ваші останні парсинги\n\n" + "\n".join(
+        f"{fmt_date(ts)}: {title} · {period_text(days)} · "
+        f"{found} юзернеймів із {seen} повідомлень"
+        for title, days, found, seen, ts in rows
+    )
+
+
+@dp.message(Command("menu", "me", "cabinet"), PRIVATE)
+async def cabinet(m: Message):
+    touch_user(m.from_user)
+    uid = m.from_user.id
+    await m.answer(cabinet_text(uid), reply_markup=cabinet_kb(uid))
+
+
+@dp.callback_query(F.data.startswith("cab:"))
+async def cabinet_cb(cb: CallbackQuery, state: FSMContext):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    what = cb.data.split(":", 1)[1]
+    back = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⬅️ У кабінет", callback_data="cab:menu")
+    ]])
+    if what == "menu":
+        touch_user(cb.from_user)
+        try:
+            await cb.message.edit_text(cabinet_text(uid), reply_markup=cabinet_kb(uid))
+        except Exception:
+            pass
+    elif what == "login":
+        await begin_login(uid, chat_id, state)
+    elif what == "logout":
+        await cb.message.edit_text(
+            "Вийти з акаунта? Сесію буде видалено, парсинг стане недоступним "
+            "до нового входу.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Так, вийти", callback_data="cab:logout_yes"),
+                InlineKeyboardButton(text="Ні", callback_data="cab:menu"),
+            ]]),
+        )
+    elif what == "logout_yes":
+        if uid in busy_users:
+            return await cb.answer("Спочатку зупиніть парсинг", show_alert=True)
+        await do_logout(uid)
+        await cb.message.edit_text("Ви вийшли, сесію видалено.", reply_markup=back)
+    elif what == "history":
+        await bot.send_message(chat_id, history_text(uid))
+    elif what == "parses":
+        await bot.send_message(chat_id, my_parses_text(uid))
+    elif what == "ref":
+        await bot.send_message(
+            chat_id, await ref_text(uid), disable_web_page_preview=True
+        )
+    elif what == "promo":
+        await bot.send_message(
+            chat_id,
+            "Надішліть команду: /promo КОД\nПромокод діє на наступну покупку.",
+        )
+    await cb.answer()
 
 
 # ---------- оплата (Telegram Stars) ----------
@@ -655,16 +881,23 @@ async def cancel(m: Message, state: FSMContext):
     await m.answer("Скасовано.")
 
 
+LOGIN_TEXT = (
+    "Вхід виконується у ваш акаунт, сесія зберігається на сервері "
+    "в зашифрованому вигляді. Вийти й видалити її можна командою /logout "
+    "(також можна завершити сеанс у Telegram: Налаштування → Пристрої).\n\n"
+    "Надішліть номер у форматі +380XXXXXXXXX. Скасування: /cancel"
+)
+
+
+async def begin_login(uid, chat_id, state: FSMContext):
+    await drop_pending(uid)
+    await state.set_state(Login.phone)
+    await bot.send_message(chat_id, LOGIN_TEXT)
+
+
 @dp.message(Command("login"), PRIVATE)
 async def login(m: Message, state: FSMContext):
-    await drop_pending(m.from_user.id)
-    await state.set_state(Login.phone)
-    await m.answer(
-        "Вхід виконується у ваш акаунт, сесія зберігається на сервері "
-        "в зашифрованому вигляді. Вийти й видалити її можна командою /logout "
-        "(також можна завершити сеанс у Telegram: Налаштування → Пристрої).\n\n"
-        "Надішліть номер у форматі +380XXXXXXXXX. Скасування: /cancel"
-    )
+    await begin_login(m.from_user.id, m.chat.id, state)
 
 
 @dp.message(Login.phone)
@@ -752,9 +985,8 @@ async def got_password(m: Message, state: FSMContext):
     await finish_login(m, state, client)
 
 
-@dp.message(Command("logout"), PRIVATE)
-async def logout(m: Message):
-    _, enc = get_user(m.from_user.id)
+async def do_logout(uid):
+    _, enc = get_user(uid)
     if enc:
         client = TelegramClient(
             StringSession(fernet.decrypt(enc).decode()), API_ID, API_HASH
@@ -766,7 +998,12 @@ async def logout(m: Message):
             pass
         finally:
             await client.disconnect()
-    set_session(m.from_user.id, None)
+    set_session(uid, None)
+
+
+@dp.message(Command("logout"), PRIVATE)
+async def logout(m: Message):
+    await do_logout(m.from_user.id)
     await m.answer("Ви вийшли, сесію видалено.")
 
 
@@ -876,11 +1113,28 @@ async def run_parse(chat_id, uid, args):
         (title, seen, len(names), log_id),
     )
     db.commit()
+
+    # статистика чату для кнопки «📊»
+    cs = st.get("chat_stats")
+    kb = None
+    if cs and cs["total"]:
+        last_stats[uid] = {
+            "title": title,
+            "period": ("коментарі до поста" if parse_post_link(args.target)
+                       else period_text(args.days)),
+            "total": cs["total"],
+            "hours": cs["hours"],
+            "ranked": sorted(
+                ((n, c) for c, n in cs["users"].values()), key=lambda x: -x[1]
+            ),
+        }
+        kb = STATS_KB
+
     head = "⛔ Зупинено. " if stopped else ""
     if not names:
         return await status_msg.edit_text(
             f"{head}Чат: {title}\nПереглянуто: {seen}. Юзернеймів не знайдено.",
-            reply_markup=None,
+            reply_markup=kb,
         )
 
     file = BufferedInputFile(
@@ -895,6 +1149,7 @@ async def run_parse(chat_id, uid, args):
         chat_id, file,
         caption=(f"Чат: {title}\nПереглянуто: {seen}\n"
                  f"Юзернеймів: {len(names)}{note}"),
+        reply_markup=kb,
     )
     await status_msg.edit_text(
         "⛔ Зупинено" if stopped else "✅ Готово", reply_markup=None
@@ -912,6 +1167,12 @@ async def parse_cancel(cb: CallbackQuery):
 
 async def start_wizard(m: Message, target):
     uid = m.from_user.id
+    if parse_post_link(target):
+        # пост: період не потрібен, збираємо всі коментарі одразу
+        args = argparse.Namespace(
+            target=target, days=0, limit=0, keep_admins=True, keep_bots=False
+        )
+        return await run_parse(m.chat.id, uid, args)
     if not await check_access(uid, m.chat.id):
         return
     wizard[uid] = {"target": target}
@@ -1075,10 +1336,7 @@ async def bot_username():
 
 
 # ---------- для покупателей ----------
-@dp.message(Command("history"), PRIVATE)
-async def history(m: Message):
-    uid = m.from_user.id
-    touch_user(m.from_user)
+def history_text(uid):
     until, _ = get_user(uid)
     lines = payment_lines(uid)
     text = "🧾 Ваші оплати:\n" + ("\n".join(lines) if lines else "поки немає")
@@ -1091,13 +1349,16 @@ async def history(m: Message):
     nxt = next_loyalty(uid)
     if nxt:
         text += f"\nЩе {nxt[0]} оплат(и) до знижки {nxt[1]}%"
-    await m.answer(text)
+    return text
 
 
-@dp.message(Command("ref"), PRIVATE)
-async def ref(m: Message):
-    uid = m.from_user.id
+@dp.message(Command("history"), PRIVATE)
+async def history(m: Message):
     touch_user(m.from_user)
+    await m.answer(history_text(m.from_user.id))
+
+
+async def ref_text(uid):
     link = f"https://t.me/{await bot_username()}?start=ref{uid}"
     invited = db.execute(
         "SELECT COUNT(*) FROM users WHERE referrer=?", (uid,)
@@ -1105,13 +1366,18 @@ async def ref(m: Message):
     paid_n = db.execute(
         "SELECT COUNT(*) FROM users WHERE referrer=? AND ref_rewarded=1", (uid,)
     ).fetchone()[0]
-    await m.answer(
+    return (
         f"🔗 Ваше посилання:\n{link}\n\n"
         f"За кожного запрошеного, хто оплатить підписку, "
         f"ви отримаєте +{REF_DAYS} днів.\n\n"
-        f"Запрошено: {invited}\nСплатили: {paid_n}",
-        disable_web_page_preview=True,
+        f"Запрошено: {invited}\nСплатили: {paid_n}"
     )
+
+
+@dp.message(Command("ref"), PRIVATE)
+async def ref(m: Message):
+    touch_user(m.from_user)
+    await m.answer(await ref_text(m.from_user.id), disable_web_page_preview=True)
 
 
 @dp.message(Command("promo"), PRIVATE)
@@ -1518,6 +1784,13 @@ FAQ = (
     "8. Код не приходить.\n"
     "Код надсилає сам Telegram у чат «Telegram» на іншому вашому пристрої. "
     "Вводьте його з дефісами, інакше Telegram його анулює.\n\n"
+    "9. Як зібрати тих, хто коментує пост каналу?\n"
+    "Надішліть посилання на сам пост (t.me/канал/123). Працює, якщо під постом "
+    "увімкнені коментарі. Для приватного каналу ваш акаунт має бути його учасником.\n\n"
+    "10. Що таке «Статистика чату»?\n"
+    "Після парсингу під файлом з'являється кнопка: топ-10 найактивніших, "
+    "години піку й повний рейтинг у CSV. Дані зберігаються лише для "
+    "вашого останнього парсингу.\n\n"
     "Не знайшли відповіді? /support"
 )
 
