@@ -9,7 +9,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -84,6 +84,7 @@ MONO_ON = bool(MONO_CARD or MONO_JAR)
 REF_DAYS = int(os.getenv("REF_DAYS", "7"))          # бонус за приглашённого
 STAR_UAH = float(os.getenv("STAR_UAH", "0.55"))     # примерно грн за 1 ⭐ (для /stats)
 
+SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "").strip()  # напр. @your_support
 TRIAL_MESSAGES = int(os.getenv("TRIAL_MESSAGES", "1000"))  # 0 = пробний вимкнено
 BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобекап вимкнено
 
@@ -125,6 +126,8 @@ add_column("users", "ref_rewarded", "INTEGER DEFAULT 0")
 add_column("users", "reminded_until", "INTEGER DEFAULT 0")
 add_column("users", "promo", "TEXT")
 add_column("users", "trial_used", "INTEGER DEFAULT 0")
+add_column("users", "banned", "INTEGER DEFAULT 0")
+add_column("users", "ban_reason", "TEXT")
 add_column("payments", "plan", "TEXT")
 add_column("uah_payments", "promo", "TEXT")
 db.executescript(
@@ -272,6 +275,13 @@ def trial_available(uid):
     return bool(row) and not row[0] and not row[1] and paid_count(uid) == 0
 
 
+def is_banned(uid):
+    if uid in ADMIN_IDS:
+        return False
+    row = db.execute("SELECT banned FROM users WHERE user_id=?", (uid,)).fetchone()
+    return bool(row and row[0])
+
+
 def has_sub(uid):
     if uid in ADMIN_IDS:
         return True
@@ -417,6 +427,8 @@ HELP = (
     "/history: історія оплат і ваша знижка\n"
     "/ref: запросити друга й отримати дні підписки\n"
     "/promo КОД: активувати промокод\n"
+    "/faq: поширені питання\n"
+    "/support: звернутися в підтримку\n"
     "\n<b>Парсинг:</b> просто надішліть посилання на чат або @username, "
     "налаштування оберете кнопками.\n"
     "Або вручну: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
@@ -515,6 +527,8 @@ async def buy_plan(cb: CallbackQuery):
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery):
     key, _ = parse_payload(q.invoice_payload)
+    if is_banned(q.from_user.id):
+        return await q.answer(ok=False, error_message="Доступ заборонено.")
     ok = key in PLANS and q.total_amount == price_for(q.from_user.id, key)
     await q.answer(
         ok=ok,
@@ -1081,6 +1095,10 @@ ADMIN_HELP = (
     "/newpromo КОД ВІДСОТОК [ЛІМІТ] [ДНІВ]: створити промокод\n"
     "   (ЛІМІТ 0 = без ліміту, ДНІВ 0 = безстроково)\n"
     "/promos: список промокодів\n"
+    "/ban <id або @username> [причина]: заблокувати користувача\n"
+    "/unban <id або @username>: розблокувати\n"
+    "/banned: список заблокованих\n"
+    "/reply <id> <текст>: відповісти на звернення в підтримку\n"
     "/delpromo КОД: видалити промокод"
 )
 
@@ -1333,6 +1351,169 @@ async def del_promo(m: Message, command: CommandObject):
     await m.answer("Видалено." if cur.rowcount else "Такого промокоду немає.")
 
 
+# ---------- блокування, FAQ і підтримка ----------
+class BanMiddleware(BaseMiddleware):
+    """Мовчки відсікає всі дії заблокованих користувачів."""
+
+    async def __call__(self, handler, event, data):
+        u = getattr(event, "from_user", None)
+        # платіж, що вже пройшов, обробляємо завжди, щоб не втратити гроші
+        if u and is_banned(u.id) and not getattr(event, "successful_payment", None):
+            try:
+                if hasattr(event, "data"):  # натискання кнопки
+                    await event.answer("⛔ Доступ заборонено.", show_alert=True)
+                else:
+                    await event.answer("⛔ Доступ до бота заборонено.")
+            except Exception:
+                pass
+            return None
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(BanMiddleware())
+dp.callback_query.outer_middleware(BanMiddleware())
+
+
+def resolve_user(arg):
+    arg = (arg or "").strip()
+    if arg.lstrip("-").isdigit():
+        return int(arg)
+    row = db.execute(
+        "SELECT user_id FROM users WHERE LOWER(uname)=?",
+        (arg.lstrip("@").lower(),),
+    ).fetchone()
+    return row[0] if row else None
+
+
+@dp.message(Command("ban"), PRIVATE)
+async def ban(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    parts = (command.args or "").split(maxsplit=1)
+    if not parts:
+        return await m.answer("/ban <id або @username> [причина]")
+    uid = resolve_user(parts[0])
+    if uid is None:
+        return await m.answer("Користувача не знайдено в базі.")
+    if uid in ADMIN_IDS:
+        return await m.answer("Адміна заблокувати не можна.")
+    reason = parts[1] if len(parts) > 1 else ""
+    db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (uid,))
+    db.execute(
+        "UPDATE users SET banned=1, ban_reason=? WHERE user_id=?", (reason, uid)
+    )
+    db.commit()
+    task = running.get(uid)
+    if task and not task.done():
+        task.cancel()
+    await m.answer(
+        f"⛔ {name_of(uid)} ({uid}) заблоковано."
+        + (f"\nПричина: {reason}" if reason else "")
+    )
+
+
+@dp.message(Command("unban"), PRIVATE)
+async def unban(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    uid = resolve_user(command.args)
+    if uid is None:
+        return await m.answer("/unban <id або @username>")
+    db.execute(
+        "UPDATE users SET banned=0, ban_reason=NULL WHERE user_id=?", (uid,)
+    )
+    db.commit()
+    await m.answer(f"✅ {name_of(uid)} ({uid}) розблоковано.")
+
+
+@dp.message(Command("banned"), PRIVATE)
+async def banned_list(m: Message):
+    if not is_admin(m):
+        return
+    rows = db.execute(
+        "SELECT user_id, ban_reason FROM users WHERE banned=1"
+    ).fetchall()
+    if not rows:
+        return await m.answer("Заблокованих немає.")
+    await m.answer("⛔ Заблоковані:\n" + "\n".join(
+        f"{name_of(uid)} ({uid})" + (f": {reason}" if reason else "")
+        for uid, reason in rows
+    ))
+
+
+FAQ = (
+    "❓ Поширені питання\n\n"
+    "1. Як почати?\n"
+    "/login → номер телефону → код із Telegram, який треба вводити через "
+    "дефіси (1-2-3-4-5). Потім надішліть посилання на чат.\n\n"
+    "2. Чому пише, що акаунт не є учасником чату?\n"
+    "Парсинг іде від вашого акаунта, тому ви маєте бути в чаті. Для приватного "
+    "чату спочатку вступіть у нього, а потім надішліть посилання-запрошення.\n\n"
+    "3. Чому в списку не всі учасники?\n"
+    "Бот збирає тих, хто писав у чаті за обраний період і має @username. "
+    "Мовчазні учасники й люди без юзернейма до списку не потрапляють.\n\n"
+    "4. Скільки триває парсинг і як зупинити?\n"
+    "Залежить від розміру чату. Кнопка «⛔ Зупинити» перериває парсинг і "
+    "надсилає все, що вже зібрано.\n\n"
+    "5. Які є ліміти?\n"
+    f"За раз переглядається до {MAX_MESSAGES} повідомлень.\n\n"
+    "6. Як оплатити?\n"
+    "/buy: Telegram Stars або гривні на monobank. Повторна оплата подовжує "
+    "поточну підписку, а не замінює її.\n\n"
+    "7. Чи безпечно входити в акаунт?\n"
+    "Сесія зберігається в зашифрованому вигляді. Вийти й видалити її можна "
+    "командою /logout, а сеанс також можна завершити в Telegram: "
+    "Налаштування → Пристрої.\n\n"
+    "8. Код не приходить.\n"
+    "Код надсилає сам Telegram у чат «Telegram» на іншому вашому пристрої. "
+    "Вводьте його з дефісами, інакше Telegram його анулює.\n\n"
+    "Не знайшли відповіді? /support"
+)
+
+
+@dp.message(Command("faq"), PRIVATE)
+async def faq(m: Message):
+    await m.answer(FAQ)
+
+
+_last_support = {}
+
+
+@dp.message(Command("support"), PRIVATE)
+async def support(m: Message, command: CommandObject):
+    uid = m.from_user.id
+    text = (command.args or "").strip()
+    if not text:
+        msg = ("🆘 Підтримка\n\nОпишіть проблему в одному повідомленні:\n"
+               "/support ваш текст\nМи відповімо тут, у боті.")
+        if SUPPORT_CONTACT:
+            msg += f"\n\nАбо напишіть напряму: {SUPPORT_CONTACT}"
+        return await m.answer(msg + "\n\nСпершу гляньте /faq.")
+    if time.time() - _last_support.get(uid, 0) < 60:
+        return await m.answer("Зачекайте хвилину перед наступним зверненням.")
+    _last_support[uid] = time.time()
+    touch_user(m.from_user)
+    await notify_admins(
+        f"🆘 Звернення від {name_of(uid)} ({uid}):\n\n{text[:3000]}\n\n"
+        f"Відповісти: /reply {uid} текст"
+    )
+    await m.answer("✅ Звернення надіслано. Ми відповімо тут, у боті.")
+
+
+@dp.message(Command("reply"), PRIVATE)
+async def reply_user(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    parts = (command.args or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[0].lstrip("-").isdigit():
+        return await m.answer("/reply <id> <текст>")
+    try:
+        await bot.send_message(int(parts[0]), "💬 Відповідь підтримки:\n\n" + parts[1])
+    except Exception as e:
+        return await m.answer(f"Не вдалося надіслати: {e}")
+    await m.answer("✅ Надіслано.")
+
+
 # ---------- автобекап, пробний період, сповіщення про проблеми ----------
 _last_problem = {}
 
@@ -1426,7 +1607,7 @@ async def reminder_loop():
                 (now, now + 86400),
             ).fetchall()
             for uid, until in rows:
-                if uid not in ADMIN_IDS:
+                if uid not in ADMIN_IDS and not is_banned(uid):
                     hours = max(1, (until - now) // 3600)
                     try:
                         await bot.send_message(
