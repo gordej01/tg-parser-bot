@@ -773,10 +773,8 @@ async def start(m: Message, command: CommandObject):
         return await m.answer(
             cabinet_text(uid), reply_markup=cabinet_kb(uid), parse_mode="HTML"
         )
-    kb = InlineKeyboardMarkup(inline_keyboard=tariff_rows(uid) + [
-        [InlineKeyboardButton(text="📋 Меню", callback_data="go:menu"),
-         InlineKeyboardButton(text="❓ Як це працює", callback_data="go:faq")],
-    ])
+    # без підписки: текст і тарифи; з підпискою (вище): головне меню
+    kb = InlineKeyboardMarkup(inline_keyboard=tariff_rows(uid))
     await m.answer(welcome_text(), reply_markup=kb, parse_mode="HTML")
 
 
@@ -811,7 +809,8 @@ def welcome_text():
         lines.append(f"• {name}: <b>{UAH[key]} грн</b> або {stars} ⭐")
     if TRIAL_MESSAGES > 0:
         lines += ["", f"🎁 Новим користувачам: один безкоштовний пробний "
-                      f"парсинг (до {TRIAL_MESSAGES} повідомлень)"]
+                      f"парсинг (до {TRIAL_MESSAGES} повідомлень), просто "
+                      "надішліть посилання на чат"]
     lines += [
         "",
         "Оплата: Telegram Stars" + (" або карткою monobank" if MONO_ON else "")
