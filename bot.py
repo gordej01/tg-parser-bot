@@ -56,15 +56,15 @@ except ValueError as e:
 
 # тарифы: ключ -> (дней, цена в звёздах)
 PLANS = {
-    "7":  (7,  int(os.getenv("PRICE_7",  "100"))),
-    "30": (30, int(os.getenv("PRICE_30", "250"))),
-    "90": (90, int(os.getenv("PRICE_90", "600"))),
+    "7":  (7,  int(os.getenv("PRICE_7",  "200"))),
+    "30": (30, int(os.getenv("PRICE_30", "600"))),
+    "90": (90, int(os.getenv("PRICE_90", "760"))),
 }
 # орієнтовна ціна в гривнях (тільки для показу, оплата зірками)
 UAH = {
-    "7":  int(os.getenv("UAH_7",  "79")),
-    "30": int(os.getenv("UAH_30", "199")),
-    "90": int(os.getenv("UAH_90", "449")),
+    "7":  int(os.getenv("UAH_7",  "99")),
+    "30": int(os.getenv("UAH_30", "249")),
+    "90": int(os.getenv("UAH_90", "549")),
 }
 
 # персональные скидки: DISCOUNTS=user_id:процент,user_id:процент
@@ -101,7 +101,7 @@ BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобек
 
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
-POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "30000"))  # ліміт для готових акаунтів
+POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "200000"))  # ліміт для готових акаунтів
 POOL_JOINS_PER_DAY = int(os.getenv("POOL_JOINS_PER_DAY", "10"))  # вступів у чати на акаунт за добу
 
 # часовой пояс для статистики по часам
