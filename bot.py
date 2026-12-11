@@ -19,7 +19,7 @@ from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, ErrorEvent, FSInputFile, InlineKeyboardButton,
+    BotCommand, BufferedInputFile, CallbackQuery, ErrorEvent, FSInputFile, InlineKeyboardButton,
     InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery,
 )
 from cryptography.fernet import Fernet
@@ -547,13 +547,11 @@ def stats_text(s):
     return "\n".join(lines)
 
 
-@dp.callback_query(F.data == "stats:show")
-async def stats_show(cb: CallbackQuery):
-    s = last_stats.get(cb.from_user.id)
+async def send_chat_stats(chat_id, uid):
+    """Надсилає статистику останнього парсингу. False, якщо даних немає."""
+    s = last_stats.get(uid)
     if not s:
-        return await cb.answer("Дані застаріли, запустіть парсинг заново", show_alert=True)
-    await cb.answer()
-    chat_id = cb.message.chat.id
+        return False
     await bot.send_message(chat_id, stats_text(s), parse_mode="HTML")
     buf = io.StringIO()
     w = csv.writer(buf)
@@ -568,6 +566,15 @@ async def stats_show(cb: CallbackQuery):
         ),
         caption="Повний рейтинг авторів",
     )
+    return True
+
+
+@dp.callback_query(F.data == "stats:show")
+async def stats_show(cb: CallbackQuery):
+    if not last_stats.get(cb.from_user.id):
+        return await cb.answer("Дані застаріли, запустіть парсинг заново", show_alert=True)
+    await cb.answer()
+    await send_chat_stats(cb.message.chat.id, cb.from_user.id)
 
 
 async def collect(uid, args, progress, st):
@@ -762,14 +769,19 @@ async def start(m: Message, command: CommandObject):
             db.commit()
     if getattr(command, "command", "start") == "help":
         return await m.answer(HELP, parse_mode="HTML")
+    if has_sub(uid):
+        return await m.answer(
+            cabinet_text(uid), reply_markup=cabinet_kb(uid), parse_mode="HTML"
+        )
     kb = InlineKeyboardMarkup(inline_keyboard=tariff_rows(uid) + [
-        [InlineKeyboardButton(text="👤 Кабінет", callback_data="go:menu"),
+        [InlineKeyboardButton(text="📋 Меню", callback_data="go:menu"),
          InlineKeyboardButton(text="❓ Як це працює", callback_data="go:faq")],
     ])
     await m.answer(welcome_text(), reply_markup=kb, parse_mode="HTML")
 
 
 PLAN_NAMES = {"7": "Тиждень (7 дн.)", "30": "Місяць (30 дн.)", "90": "3 місяці (90 дн.)"}
+SHORT_NAMES = {"7": "Тиждень", "30": "Місяць", "90": "3 місяці"}
 
 
 def welcome_text():
@@ -822,7 +834,7 @@ async def go(cb: CallbackQuery):
         touch_user(cb.from_user)
         await bot.send_message(
             chat_id, cabinet_text(cb.from_user.id),
-            reply_markup=cabinet_kb(cb.from_user.id),
+            reply_markup=cabinet_kb(cb.from_user.id), parse_mode="HTML",
         )
     await cb.answer()
 
@@ -853,28 +865,31 @@ async def status(m: Message):
 
 # ---------- особистий кабінет ----------
 def cabinet_text(uid):
-    n = db.execute(
-        "SELECT COUNT(*) FROM parse_log WHERE user_id=?", (uid,)
-    ).fetchone()[0]
-    return f"👤 Особистий кабінет\n\n{status_text(uid)}\nПарсингів виконано: {n}"
+    """Головне меню: заголовок і рядок про підписку."""
+    until, _ = get_user(uid)
+    if uid in ADMIN_IDS:
+        sub = "Підписка: безліміт (адмін)"
+    elif until > time.time():
+        sub = f"Підписка до {fmt_date(until)}"
+    else:
+        sub = "Підписки немає"
+    text = f"<b>Головне меню</b>\n<i>{sub}</i>"
+    if uid not in ADMIN_IDS and trial_available(uid):
+        text += f"\n🎁 Є безкоштовний пробний парсинг (до {TRIAL_MESSAGES} повідомлень)"
+    return text
+
+
+def _b(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
 
 
 def cabinet_kb(uid):
-    _, enc = get_user(uid)
-    acc = (
-        [InlineKeyboardButton(text="🔄 Перепідключити", callback_data="cab:login"),
-         InlineKeyboardButton(text="🚪 Вийти", callback_data="cab:logout")]
-        if enc else
-        [InlineKeyboardButton(text="🔑 Увійти в акаунт", callback_data="cab:login")]
-    )
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💳 Купити / продовжити", callback_data="go:buy")],
-        acc,
-        [InlineKeyboardButton(text="🧾 Оплати", callback_data="cab:history"),
-         InlineKeyboardButton(text="🔍 Мої парсинги", callback_data="cab:parses")],
-        [InlineKeyboardButton(text="🔗 Запросити друга", callback_data="cab:ref"),
-         InlineKeyboardButton(text="🎟 Промокод", callback_data="cab:promo")],
-        [InlineKeyboardButton(text="❓ FAQ", callback_data="go:faq")],
+        [_b("👥 Парсинг чатів", "mm:chat"), _b("💬 Коментарі", "mm:comm")],
+        [_b("📊 Статистика чату", "mm:stats"), _b("🔍 Мої парсинги", "cab:parses")],
+        [_b("🗂 Мої сесії", "mm:sess"), _b("🎟 Промокод", "cab:promo")],
+        [_b("💳 Підписка", "go:buy"), _b("🤝 Реферали", "cab:ref")],
+        [_b("❓ Допомога", "go:faq")],
     ])
 
 
@@ -896,7 +911,7 @@ def my_parses_text(uid, limit=5):
 async def cabinet(m: Message):
     touch_user(m.from_user)
     uid = m.from_user.id
-    await m.answer(cabinet_text(uid), reply_markup=cabinet_kb(uid))
+    await m.answer(cabinet_text(uid), reply_markup=cabinet_kb(uid), parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("cab:"))
@@ -909,7 +924,9 @@ async def cabinet_cb(cb: CallbackQuery, state: FSMContext):
     if what == "menu":
         touch_user(cb.from_user)
         try:
-            await cb.message.edit_text(cabinet_text(uid), reply_markup=cabinet_kb(uid))
+            await cb.message.edit_text(
+                cabinet_text(uid), reply_markup=cabinet_kb(uid), parse_mode="HTML"
+            )
         except Exception:
             pass
     elif what == "login":
@@ -944,6 +961,57 @@ async def cabinet_cb(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
+@dp.callback_query(F.data.startswith("mm:"))
+async def main_cb(cb: CallbackQuery):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    what = cb.data.split(":", 1)[1]
+    back = InlineKeyboardMarkup(inline_keyboard=[[_b("⬅️ У меню", "cab:menu")]])
+    if what == "chat":
+        await bot.send_message(
+            chat_id,
+            "👥 Парсинг чатів\n\nНадішліть посилання на чат:\n"
+            "• публічний: @username або t.me/назва\n"
+            "• приватний: посилання-запрошення t.me/+...\n\n"
+            "Період і фільтр адмінів оберете кнопками.",
+            reply_markup=back,
+        )
+    elif what == "comm":
+        await bot.send_message(
+            chat_id,
+            "💬 Парсинг коментарів\n\nНадішліть посилання на пост каналу, "
+            "наприклад t.me/канал/123. Бот збере тих, хто коментує цей пост.\n"
+            "Працює, якщо під постом увімкнені коментарі.",
+            reply_markup=back,
+        )
+    elif what == "stats":
+        if not await send_chat_stats(chat_id, uid):
+            await bot.send_message(
+                chat_id,
+                "Статистики поки немає. Зробіть парсинг чату, і тут з'являться "
+                "топ активних та години піку.",
+                reply_markup=back,
+            )
+    elif what == "sess":
+        _, enc = get_user(uid)
+        if enc:
+            text = ("🗂 Мої сесії\n\nВаш акаунт підключено. Парсинг іде від його "
+                    "імені, сесія зберігається зашифрованою.")
+            acc = [_b("🔄 Перепідключити", "cab:login"), _b("🚪 Вийти", "cab:logout")]
+        else:
+            text = "🗂 Мої сесії\n\nВласний акаунт не підключено."
+            if pool_available():
+                text += (" Парсинг працює через готові акаунти бота; свій акаунт "
+                         "потрібен для чатів, куди вони не можуть вступити.")
+            acc = [_b("🔑 Увійти в акаунт", "cab:login")]
+        await bot.send_message(
+            chat_id, text,
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[acc, [_b("⬅️ У меню", "cab:menu")]]
+            ),
+        )
+    await cb.answer()
+
+
 # ---------- оплата (Telegram Stars) ----------
 @dp.message(Command("buy"), PRIVATE)
 async def buy(m: Message):
@@ -953,27 +1021,49 @@ async def buy(m: Message):
 def tariff_rows(uid):
     return [
         [InlineKeyboardButton(
-            text=f"{days} днів: {price_for(uid, key)} ⭐ (≈{uah_for(uid, key)} грн)",
-            callback_data=f"buy:{key}",
+            text=f"📅 {SHORT_NAMES.get(key, f'{days} дн.')} · {days} дн. · "
+                 f"{uah_for(uid, key)} грн",
+            callback_data=f"plan:{key}",
         )]
         for key, (days, _) in PLANS.items()
-    ] + ([[InlineKeyboardButton(
-        text="💳 Сплатити гривнями (monobank)", callback_data="uah"
-    )]] if MONO_ON else [])
+    ]
+
+
+@dp.callback_query(F.data.startswith("plan:"))
+async def plan_choose(cb: CallbackQuery):
+    key = cb.data.split(":", 1)[1]
+    if key not in PLANS:
+        return await cb.answer("Невідомий тариф", show_alert=True)
+    uid = cb.from_user.id
+    rows = [[InlineKeyboardButton(
+        text=f"⭐ Telegram Stars · {price_for(uid, key)} ⭐", callback_data=f"buy:{key}"
+    )]]
+    if MONO_ON:
+        rows.append([InlineKeyboardButton(
+            text=f"💳 Картка monobank · {uah_for(uid, key)} грн",
+            callback_data=f"uah:{key}",
+        )])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="go:buy")])
+    await cb.message.answer(
+        f"{PLAN_NAMES.get(key, str(PLANS[key][0]) + ' дн.')}\nОберіть спосіб оплати:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await cb.answer()
 
 
 async def send_tariffs(user, chat_id):
     touch_user(user)
     uid = user.id
     pct = discount_for(uid)
-    kb = InlineKeyboardMarkup(inline_keyboard=tariff_rows(uid))
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=tariff_rows(uid) + [[_b("🧾 Історія оплат", "cab:history")]]
+    )
     text = "Оберіть тариф:"
     if pct:
         text = f"🎁 Ваша знижка: {pct}%\n\n" + text
     nxt = next_loyalty(uid)
     if nxt:
         text += f"\n\nЩе {nxt[0]} оплат(и) до знижки {nxt[1]}%"
-    text += "\nКнопки з ⭐: оплата в Telegram Stars."
     await bot.send_message(chat_id, text, reply_markup=kb)
 
 
@@ -2513,6 +2603,17 @@ async def uah_decide(cb: CallbackQuery):
 
 async def main():
     global _reminder_task, _backup_task, _startup_task
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Головне меню"),
+            BotCommand(command="menu", description="Особистий кабінет"),
+            BotCommand(command="buy", description="Тарифи та оплата"),
+            BotCommand(command="login", description="Підключити свій акаунт"),
+            BotCommand(command="faq", description="Поширені питання"),
+            BotCommand(command="support", description="Підтримка"),
+        ])
+    except Exception:
+        logging.warning("Не вдалося встановити команди меню")
     _reminder_task = asyncio.create_task(reminder_loop())
     _backup_task = asyncio.create_task(backup_loop())
     _startup_task = asyncio.create_task(startup_notice())
