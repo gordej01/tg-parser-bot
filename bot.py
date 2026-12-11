@@ -27,12 +27,15 @@ from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.errors import (
     AuthKeyUnregisteredError, ChannelPrivateError, ChatAdminRequiredError,
-    FloodWaitError, MsgIdInvalidError, PasswordHashInvalidError,
-    PhoneCodeExpiredError, PhoneCodeInvalidError, PhoneNumberBannedError,
-    PhoneNumberInvalidError, SessionPasswordNeededError, UserDeactivatedBanError,
+    FloodWaitError, InviteHashEmptyError, InviteHashExpiredError,
+    InviteHashInvalidError, InviteRequestSentError, MsgIdInvalidError,
+    PasswordHashInvalidError, PhoneCodeExpiredError, PhoneCodeInvalidError,
+    PhoneNumberBannedError, PhoneNumberInvalidError, SessionPasswordNeededError,
+    UserAlreadyParticipantError, UserChannelsTooMuchError, UserDeactivatedBanError,
+    UsernameInvalidError, UsernameNotOccupiedError,
 )
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import CheckChatInviteRequest
+from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import (
     ChannelParticipantsAdmins, ChatInviteAlready, PeerChannel, User,
 )
@@ -98,7 +101,8 @@ BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобек
 
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
-POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "200000"))  # ліміт для готових акаунтів
+POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "30000"))  # ліміт для готових акаунтів
+POOL_JOINS_PER_DAY = int(os.getenv("POOL_JOINS_PER_DAY", "10"))  # вступів у чати на акаунт за добу
 
 # часовой пояс для статистики по часам
 TZ_NAME = os.getenv("STATS_TZ", "Europe/Kyiv")
@@ -171,6 +175,9 @@ db.executescript(
     );
     """
 )
+db.commit()
+add_column("pool_accounts", "joins_day", "TEXT")
+add_column("pool_accounts", "joins_count", "INTEGER DEFAULT 0")
 db.commit()
 
 
@@ -362,6 +369,25 @@ def parse_post_link(target):
 
 
 async def resolve_entity(client, target):
+    try:
+        return await _resolve_entity(client, target)
+    except (InviteHashExpiredError, InviteHashInvalidError, InviteHashEmptyError):
+        raise RuntimeError(
+            "Посилання-запрошення недійсне або застаріле. Попросіть "
+            "актуальне посилання в адміністраторів чату й надішліть його знову."
+        )
+    except (UsernameNotOccupiedError, UsernameInvalidError):
+        raise RuntimeError(
+            "Чат із таким юзернеймом не знайдено. Перевірте посилання."
+        )
+    except ValueError:
+        raise RuntimeError(
+            "Не вдалося знайти цей чат. Перевірте посилання; для приватного "
+            "чату надішліть актуальне посилання-запрошення."
+        )
+
+
+async def _resolve_entity(client, target):
     post = parse_post_link(target)
     if post:
         peer = post[0]
@@ -411,14 +437,22 @@ def pool_available():
     ).fetchone() is not None
 
 
-def pool_pick():
-    """Найменш навантажений вільний акаунт: (id, session, proxy) або None."""
+def pool_pick(need_join=False):
+    """Найменш навантажений вільний акаунт: (id, session, proxy) або None.
+    need_join: лише ті, хто ще не вичерпав добовий ліміт вступів."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     rows = db.execute(
-        "SELECT id, session, proxy FROM pool_accounts "
-        "WHERE status!='dead' AND cooldown_until<=? ORDER BY last_used",
+        "SELECT id, session, proxy, COALESCE(joins_day,''), COALESCE(joins_count,0) "
+        "FROM pool_accounts WHERE status!='dead' AND cooldown_until<=? ORDER BY last_used",
         (int(time.time()),),
     ).fetchall()
-    return next((r for r in rows if r[0] not in pool_busy), None)
+    for pid, session, proxy, jday, jcount in rows:
+        if pid in pool_busy:
+            continue
+        if need_join and jday == today and jcount >= POOL_JOINS_PER_DAY:
+            continue
+        return pid, session, proxy
+    return None
 
 
 def pool_mark(pid, status, cooldown=0):
@@ -427,6 +461,47 @@ def pool_mark(pid, status, cooldown=0):
         (status, int(time.time()) + cooldown, pid),
     )
     db.commit()
+
+
+def pool_count_join(pid):
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    db.execute(
+        "UPDATE pool_accounts SET "
+        "joins_count=CASE WHEN joins_day=? THEN COALESCE(joins_count,0)+1 ELSE 1 END, "
+        "joins_day=? WHERE id=?",
+        (today, today, pid),
+    )
+    db.commit()
+
+
+async def pool_enter(client, h, pool_id):
+    """Вступає акаунтом пулу в приватний чат за запрошенням.
+    -> (entity, joined): joined=True, якщо акаунт вступив (після парсингу вийдемо)."""
+    try:
+        info = await client(CheckChatInviteRequest(h))
+        if isinstance(info, ChatInviteAlready):
+            return info.chat, False
+        try:
+            upd = await client(ImportChatInviteRequest(h))
+        except UserAlreadyParticipantError:
+            info = await client(CheckChatInviteRequest(h))
+            if isinstance(info, ChatInviteAlready):
+                return info.chat, False
+            raise RuntimeError("Не вдалося відкрити чат. Спробуйте ще раз.")
+        pool_count_join(pool_id)
+        return upd.chats[0], True
+    except (InviteHashExpiredError, InviteHashInvalidError, InviteHashEmptyError):
+        raise RuntimeError(
+            "Посилання-запрошення недійсне або застаріле. Надішліть актуальне."
+        )
+    except InviteRequestSentError:
+        raise RuntimeError(
+            "Цей чат вимагає схвалення адміністратора для вступу, "
+            "готовий акаунт не зможе зайти. Увійдіть у свій акаунт: /login"
+        )
+    except UserChannelsTooMuchError:
+        pool_mark(pool_id, "cooldown", 3600)
+        raise RuntimeError("Готовий акаунт тимчасово недоступний, спробуйте ще раз.")
 
 
 # ---------- статистика чату ----------
@@ -497,19 +572,19 @@ async def stats_show(cb: CallbackQuery):
 
 async def collect(uid, args, progress, st):
     """Собирает юзернеймы и статистику; промежуточный результат хранит в st."""
-    pool_id, proxy = None, None
+    pool_id, proxy, joined = None, None, None  # joined: чат, у який вступив акаунт пулу
     if getattr(args, "use_pool", False):
-        # готові акаунти: лише публічні чати, без вступу
         post = parse_post_link(args.target)
-        if invite_hash(args.target) or (post and isinstance(post[0], int)):
+        if post and isinstance(post[0], int):
             raise RuntimeError(
-                "Готові акаунти працюють лише з публічними чатами. "
-                "Для приватних увійдіть у свій акаунт: /login"
+                "Для посилання на пост приватного каналу потрібен ваш акаунт: /login. "
+                "Готові акаунти приймають публічні чати та посилання-запрошення (t.me/+...)."
             )
-        row = pool_pick()
+        row = pool_pick(need_join=bool(invite_hash(args.target)))
         if not row:
             raise RuntimeError(
-                "Усі готові акаунти зараз зайняті, спробуйте за кілька хвилин."
+                "Усі готові акаунти зараз зайняті або вичерпали ліміт вступів "
+                "на сьогодні. Спробуйте пізніше."
             )
         pool_id, enc, proxy = row
     else:
@@ -548,7 +623,13 @@ async def collect(uid, args, progress, st):
         limit = min(args.limit or cap, cap)
 
         post = parse_post_link(args.target)
-        entity = await resolve_entity(client, args.target)
+        h = invite_hash(args.target) if pool_id else None
+        if h:
+            entity, was_joined = await pool_enter(client, h, pool_id)
+            if was_joined:
+                joined = entity
+        else:
+            entity = await resolve_entity(client, args.target)
         title = getattr(entity, "title", None) or args.target
         if post:
             title = f"{title}, пост {post[1]}"
@@ -626,6 +707,11 @@ async def collect(uid, args, progress, st):
             )
         raise RuntimeError("Ваш акаунт не є учасником цього чату. Спочатку вступіть до нього.")
     finally:
+        if joined is not None:
+            try:
+                await client.delete_dialog(joined)  # виходимо з чату
+            except Exception:
+                logging.warning("Пул #%s: не вдалося вийти з чату", pool_id)
         pool_busy.discard(pool_id)
         await client.disconnect()
 
@@ -704,8 +790,8 @@ def welcome_text():
     if has_pool:
         lines.insert(
             6,
-            "• вбудовані акаунти бота: парсинг публічних чатів "
-            "без підключення свого акаунта",
+            "• вбудовані акаунти бота: публічні чати та приватні за "
+            "посиланням-запрошенням, без підключення свого акаунта",
         )
     lines += ["", "💰 <b>Тарифи</b>"]
     for key, (days, stars) in PLANS.items():
@@ -1012,7 +1098,12 @@ async def login(m: Message, state: FSMContext):
 
 @dp.message(Login.phone)
 async def got_phone(m: Message, state: FSMContext):
-    phone = (m.text or "").strip()
+    phone = clean_phone(m.text)
+    if not phone:
+        return await m.answer(
+            "Це не схоже на номер телефону. Надішліть номер у форматі "
+            "+380XXXXXXXXX або /cancel."
+        )
     client = TelegramClient(StringSession(), API_ID, API_HASH)
     await client.connect()
     try:
@@ -1831,6 +1922,14 @@ pending_pool = {}  # admin_id -> {"client", "phone", "hash", "label", "proxy"}
 NOCMD = ~F.text.startswith("/")
 
 
+def clean_phone(text):
+    """+380XXXXXXXXX або None, якщо це не схоже на номер телефону."""
+    digits = re.sub(r"[\s\-()]", "", (text or "").strip())
+    if re.fullmatch(r"\+?\d{9,15}", digits):
+        return digits if digits.startswith("+") else "+" + digits
+    return None
+
+
 def valid_proxy(s):
     try:
         u = urlparse(s)
@@ -1911,7 +2010,12 @@ async def pool_add_proxy(m: Message, state: FSMContext):
 @dp.message(PoolAdd.phone, F.text, NOCMD)
 async def pool_add_phone(m: Message, state: FSMContext):
     data = await state.get_data()
-    phone = m.text.strip()
+    phone = clean_phone(m.text)
+    if not phone:
+        return await m.answer(
+            "Це не схоже на номер телефону. Потрібен номер акаунта у форматі "
+            "+380XXXXXXXXX (не юзернейм). Спробуйте ще раз або /cancel."
+        )
     client = TelegramClient(
         StringSession(), API_ID, API_HASH, proxy=parse_proxy(data.get("proxy"))
     )
