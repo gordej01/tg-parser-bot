@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -25,9 +26,10 @@ from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.errors import (
-    ChatAdminRequiredError, FloodWaitError, MsgIdInvalidError,
-    PasswordHashInvalidError, PhoneCodeExpiredError, PhoneCodeInvalidError,
-    PhoneNumberInvalidError, SessionPasswordNeededError,
+    AuthKeyUnregisteredError, ChannelPrivateError, ChatAdminRequiredError,
+    FloodWaitError, MsgIdInvalidError, PasswordHashInvalidError,
+    PhoneCodeExpiredError, PhoneCodeInvalidError, PhoneNumberBannedError,
+    PhoneNumberInvalidError, SessionPasswordNeededError, UserDeactivatedBanError,
 )
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import CheckChatInviteRequest
@@ -96,6 +98,7 @@ BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобек
 
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
+POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "200000"))  # ліміт для готових акаунтів
 
 # часовой пояс для статистики по часам
 TZ_NAME = os.getenv("STATS_TZ", "Europe/Kyiv")
@@ -158,6 +161,13 @@ db.executescript(
     CREATE TABLE IF NOT EXISTS promo_uses(
         code TEXT, user_id INTEGER, ts INTEGER,
         PRIMARY KEY(code, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS pool_accounts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        label TEXT, session BLOB, proxy TEXT,
+        status TEXT DEFAULT 'ok',
+        cooldown_until INTEGER DEFAULT 0,
+        uses INTEGER DEFAULT 0, last_used INTEGER DEFAULT 0
     );
     """
 )
@@ -383,6 +393,42 @@ def build_parser():
     return p
 
 
+# ---------- пул готових акаунтів ----------
+pool_busy = set()  # id акаунтів пулу, які зараз парсять
+
+
+def parse_proxy(s):
+    """socks5://user:pass@host:port -> кортеж для Telethon (потрібен python-socks)."""
+    if not s:
+        return None
+    u = urlparse(s)
+    return (u.scheme, u.hostname, u.port, True, u.username, u.password)
+
+
+def pool_available():
+    return db.execute(
+        "SELECT 1 FROM pool_accounts WHERE status!='dead' LIMIT 1"
+    ).fetchone() is not None
+
+
+def pool_pick():
+    """Найменш навантажений вільний акаунт: (id, session, proxy) або None."""
+    rows = db.execute(
+        "SELECT id, session, proxy FROM pool_accounts "
+        "WHERE status!='dead' AND cooldown_until<=? ORDER BY last_used",
+        (int(time.time()),),
+    ).fetchall()
+    return next((r for r in rows if r[0] not in pool_busy), None)
+
+
+def pool_mark(pid, status, cooldown=0):
+    db.execute(
+        "UPDATE pool_accounts SET status=?, cooldown_until=? WHERE id=?",
+        (status, int(time.time()) + cooldown, pid),
+    )
+    db.commit()
+
+
 # ---------- статистика чату ----------
 def display_name(s):
     if getattr(s, "username", None):
@@ -451,17 +497,46 @@ async def stats_show(cb: CallbackQuery):
 
 async def collect(uid, args, progress, st):
     """Собирает юзернеймы и статистику; промежуточный результат хранит в st."""
-    _, enc = get_user(uid)
-    if not enc:
-        raise RuntimeError("Спочатку увійдіть в акаунт: /login")
+    pool_id, proxy = None, None
+    if getattr(args, "use_pool", False):
+        # готові акаунти: лише публічні чати, без вступу
+        post = parse_post_link(args.target)
+        if invite_hash(args.target) or (post and isinstance(post[0], int)):
+            raise RuntimeError(
+                "Готові акаунти працюють лише з публічними чатами. "
+                "Для приватних увійдіть у свій акаунт: /login"
+            )
+        row = pool_pick()
+        if not row:
+            raise RuntimeError(
+                "Усі готові акаунти зараз зайняті, спробуйте за кілька хвилин."
+            )
+        pool_id, enc, proxy = row
+    else:
+        _, enc = get_user(uid)
+        if not enc:
+            raise RuntimeError("Спочатку увійдіть в акаунт: /login")
 
     client = TelegramClient(
         StringSession(fernet.decrypt(enc).decode()),
-        API_ID, API_HASH, flood_sleep_threshold=60,
+        API_ID, API_HASH, flood_sleep_threshold=60, proxy=parse_proxy(proxy),
     )
-    await client.connect()
+    if pool_id:
+        pool_busy.add(pool_id)
+        db.execute(
+            "UPDATE pool_accounts SET last_used=?, uses=uses+1 WHERE id=?",
+            (int(time.time()), pool_id),
+        )
+        db.commit()
     try:
+        await client.connect()
         if not await client.is_user_authorized():
+            if pool_id:
+                pool_mark(pool_id, "dead")
+                await notify_problem(
+                    f"pool{pool_id}", f"⚠️ Пул: акаунт #{pool_id} розлогінено."
+                )
+                raise RuntimeError("Готовий акаунт тимчасово недоступний, спробуйте ще раз.")
             set_session(uid, None)
             raise RuntimeError("Сесія недійсна. Увійдіть заново: /login")
 
@@ -469,7 +544,8 @@ async def collect(uid, args, progress, st):
             datetime.now(timezone.utc) - timedelta(days=args.days)
             if args.days > 0 else None
         )
-        limit = min(args.limit or MAX_MESSAGES, MAX_MESSAGES)
+        cap = POOL_MAX_MESSAGES if pool_id else MAX_MESSAGES
+        limit = min(args.limit or cap, cap)
 
         post = parse_post_link(args.target)
         entity = await resolve_entity(client, args.target)
@@ -529,7 +605,28 @@ async def collect(uid, args, progress, st):
             raise RuntimeError("Під цим постом немає коментарів, або пост не знайдено.")
 
         return title, seen, list(collected)
+    except FloodWaitError as e:
+        if pool_id:
+            pool_mark(pool_id, "cooldown", e.seconds)
+        raise
+    except (AuthKeyUnregisteredError, UserDeactivatedBanError, PhoneNumberBannedError):
+        if pool_id:
+            pool_mark(pool_id, "dead")
+            await notify_problem(
+                f"pool{pool_id}", f"🚫 Пул: акаунт #{pool_id} заблоковано або відкликано."
+            )
+            raise RuntimeError("Готовий акаунт тимчасово недоступний, спробуйте ще раз.")
+        set_session(uid, None)
+        raise RuntimeError("Сесія недійсна. Увійдіть заново: /login")
+    except ChannelPrivateError:
+        if pool_id:
+            raise RuntimeError(
+                "Чат закритий, його не видно без вступу. "
+                "Для приватних чатів увійдіть у свій акаунт: /login"
+            )
+        raise RuntimeError("Ваш акаунт не є учасником цього чату. Спочатку вступіть до нього.")
     finally:
+        pool_busy.discard(pool_id)
         await client.disconnect()
 
 
@@ -579,41 +676,49 @@ async def start(m: Message, command: CommandObject):
             db.commit()
     if getattr(command, "command", "start") == "help":
         return await m.answer(HELP, parse_mode="HTML")
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💳 Тарифи та оплата", callback_data="go:buy")],
-        [InlineKeyboardButton(text="👤 Кабінет", callback_data="go:menu")],
-        [InlineKeyboardButton(text="❓ Як це працює", callback_data="go:faq"),
-         InlineKeyboardButton(text="📋 Команди", callback_data="go:help")],
+    kb = InlineKeyboardMarkup(inline_keyboard=tariff_rows(uid) + [
+        [InlineKeyboardButton(text="👤 Кабінет", callback_data="go:menu"),
+         InlineKeyboardButton(text="❓ Як це працює", callback_data="go:faq")],
     ])
-    await m.answer(welcome_text(), reply_markup=kb)
+    await m.answer(welcome_text(), reply_markup=kb, parse_mode="HTML")
+
+
+PLAN_NAMES = {"7": "Тиждень (7 дн.)", "30": "Місяць (30 дн.)", "90": "3 місяці (90 дн.)"}
 
 
 def welcome_text():
+    pool = globals().get("pool_available")
+    has_pool = bool(pool and pool())
     lines = [
-        "👋 Ласкаво просимо!",
+        "👋 <b>Ласкаво просимо!</b>",
         "",
-        "Бот збирає юзернейми активних учасників Telegram-чатів.",
+        "Доступ до бота відкривається за підпискою.",
         "",
-        "• парсинг тих, хто писав у чаті: публічні групи та приватні "
-        "за посиланням-запрошенням",
-        "• коментатори під постом каналу: надішліть посилання на пост",
+        "• парсинг учасників і активних із груп, коментаторів постів",
+        "• публічні чати та приватні за посиланням-запрошенням",
         "• статистика чату: топ активних і години піку",
-        "• період і фільтр адмінів обираєте кнопками",
-        "• парсинг іде з вашого акаунта, сесія зберігається зашифрованою",
-        "• результат файлом .txt, а довгий парсинг можна зупинити й забрати "
-        "те, що вже зібрано",
-        "",
-        "💰 Тарифи",
+        "• підключення свого акаунта: приватні чати, сесія зашифрована",
+        "• період і фільтр адмінів обираєте кнопками, результат файлом",
+        "• особистий кабінет: ваші сесії та налаштування бачите тільки ви",
     ]
+    if has_pool:
+        lines.insert(
+            6,
+            "• вбудовані акаунти бота: парсинг публічних чатів "
+            "без підключення свого акаунта",
+        )
+    lines += ["", "💰 <b>Тарифи</b>"]
     for key, (days, stars) in PLANS.items():
-        lines.append(f"• {days} днів: {UAH[key]} грн або {stars} ⭐")
-    lines.append(
-        "Оплата: Telegram Stars" + (" або гривні на monobank." if MONO_ON else ".")
-    )
+        name = PLAN_NAMES.get(key, f"{days} дн.")
+        lines.append(f"• {name}: <b>{UAH[key]} грн</b> або {stars} ⭐")
     if TRIAL_MESSAGES > 0:
-        lines += ["", f"🎁 Новим користувачам: один безкоштовний пробний парсинг "
-                      f"(до {TRIAL_MESSAGES} повідомлень)."]
-    lines += ["", "Щоб почати: /login, потім надішліть посилання на чат."]
+        lines += ["", f"🎁 Новим користувачам: один безкоштовний пробний "
+                      f"парсинг (до {TRIAL_MESSAGES} повідомлень)"]
+    lines += [
+        "",
+        "Оплата: Telegram Stars" + (" або карткою monobank" if MONO_ON else "")
+        + ". Оберіть тариф:",
+    ]
     return "\n".join(lines)
 
 
@@ -759,11 +864,8 @@ async def buy(m: Message):
     await send_tariffs(m.from_user, m.chat.id)
 
 
-async def send_tariffs(user, chat_id):
-    touch_user(user)
-    uid = user.id
-    pct = discount_for(uid)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+def tariff_rows(uid):
+    return [
         [InlineKeyboardButton(
             text=f"{days} днів: {price_for(uid, key)} ⭐ (≈{uah_for(uid, key)} грн)",
             callback_data=f"buy:{key}",
@@ -771,7 +873,14 @@ async def send_tariffs(user, chat_id):
         for key, (days, _) in PLANS.items()
     ] + ([[InlineKeyboardButton(
         text="💳 Сплатити гривнями (monobank)", callback_data="uah"
-    )]] if MONO_ON else []))
+    )]] if MONO_ON else [])
+
+
+async def send_tariffs(user, chat_id):
+    touch_user(user)
+    uid = user.id
+    pct = discount_for(uid)
+    kb = InlineKeyboardMarkup(inline_keyboard=tariff_rows(uid))
     text = "Оберіть тариф:"
     if pct:
         text = f"🎁 Ваша знижка: {pct}%\n\n" + text
@@ -877,6 +986,7 @@ async def drop_pending(uid):
 @dp.message(Command("cancel"), PRIVATE)
 async def cancel(m: Message, state: FSMContext):
     await drop_pending(m.from_user.id)
+    await drop_pool_pending(m.from_user.id)
     await state.clear()
     await m.answer("Скасовано.")
 
@@ -1034,7 +1144,7 @@ async def check_access(uid, chat_id):
         else:
             await bot.send_message(chat_id, "Потрібна підписка: /buy")
             return None
-    if not get_user(uid)[1]:
+    if not get_user(uid)[1] and not pool_available():
         await bot.send_message(chat_id, "Спочатку увійдіть в акаунт: /login")
         return None
     if uid in busy_users:
@@ -1048,6 +1158,7 @@ async def run_parse(chat_id, uid, args):
     if not mode:
         return
     trial = mode == "trial"
+    args.use_pool = not get_user(uid)[1]  # без свого акаунта: готовий акаунт із пулу
     if trial:
         args.limit = min(args.limit or TRIAL_MESSAGES, TRIAL_MESSAGES)
     busy_users.add(uid)
@@ -1062,6 +1173,7 @@ async def run_parse(chat_id, uid, args):
             f"🔍 {name_of(uid)} ({uid}) парсить: {args.target}\n"
             f"Період: {period_text(args.days)}"
             + (" (пробний)" if trial else "")
+            + (" (готовий акаунт)" if args.use_pool else "")
         )
     status_msg = await bot.send_message(
         chat_id, "⏳ Чекаю черги…", reply_markup=cancel_kb()
@@ -1416,6 +1528,9 @@ ADMIN_HELP = (
     "/unban <id або @username>: розблокувати\n"
     "/banned: список заблокованих\n"
     "/reply <id> <текст>: відповісти на звернення в підтримку\n"
+    "/pool: список готових акаунтів\n"
+    "/pooladd: додати акаунт у пул (вхід прямо в боті)\n"
+    "/pooldel <id>: видалити акаунт із пулу\n"
     "/delpromo КОД: видалити промокод"
 )
 
@@ -1666,6 +1781,212 @@ async def del_promo(m: Message, command: CommandObject):
     cur = db.execute("DELETE FROM promos WHERE code=?", (code,))
     db.commit()
     await m.answer("Видалено." if cur.rowcount else "Такого промокоду немає.")
+
+
+@dp.message(Command("pool"), PRIVATE)
+async def pool_list(m: Message):
+    if not is_admin(m):
+        return
+    rows = db.execute(
+        "SELECT id, label, status, cooldown_until, uses FROM pool_accounts"
+    ).fetchall()
+    if not rows:
+        return await m.answer("Пул порожній. Додайте акаунт: /pooladd")
+    now = time.time()
+    lines = ["🗂 Пул акаунтів\n"]
+    for pid, label, st, cd, uses in rows:
+        if st == "dead":
+            state = "❌ недоступний"
+        elif cd > now:
+            state = f"⏸ пауза ще {int(cd - now)} с"
+        else:
+            state = "✅ готовий"
+        busy = ", зараз парсить" if pid in pool_busy else ""
+        lines.append(f"#{pid} {label}: {state}{busy}, використань: {uses}")
+    await m.answer("\n".join(lines))
+
+
+@dp.message(Command("pooldel"), PRIVATE)
+async def pool_del(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        return await m.answer("/pooldel <id>")
+    cur = db.execute("DELETE FROM pool_accounts WHERE id=?", (int(arg),))
+    db.commit()
+    await m.answer("Видалено." if cur.rowcount else "Такого акаунта немає.")
+
+
+# ---------- додавання акаунта в пул (лише адмін, прямо в боті) ----------
+class PoolAdd(StatesGroup):
+    label = State()
+    proxy = State()
+    phone = State()
+    code = State()
+    password = State()
+
+
+pending_pool = {}  # admin_id -> {"client", "phone", "hash", "label", "proxy"}
+NOCMD = ~F.text.startswith("/")
+
+
+def valid_proxy(s):
+    try:
+        u = urlparse(s)
+        return u.scheme in ("socks5", "socks4", "http") and bool(u.hostname) and bool(u.port)
+    except ValueError:
+        return False
+
+
+async def drop_pool_pending(uid):
+    item = pending_pool.pop(uid, None)
+    if item:
+        try:
+            await item["client"].disconnect()
+        except Exception:
+            pass
+
+
+async def finish_pool_add(m: Message, state: FSMContext, item):
+    client = item["client"]
+    me = await client.get_me()
+    session = client.session.save()
+    cur = db.execute(
+        "INSERT INTO pool_accounts(label, session, proxy) VALUES(?,?,?)",
+        (item["label"], fernet.encrypt(session.encode()), item["proxy"]),
+    )
+    db.commit()
+    await client.disconnect()
+    pending_pool.pop(m.from_user.id, None)
+    await state.clear()
+    await m.answer(
+        f"✅ Додано в пул: #{cur.lastrowid} {item['label']} "
+        f"({me.first_name}, id {me.id}). Перевірка: /pool"
+    )
+
+
+@dp.message(Command("pooladd"), PRIVATE)
+async def pool_add(m: Message, state: FSMContext):
+    if not is_admin(m):
+        return
+    await drop_pool_pending(m.from_user.id)
+    await state.set_state(PoolAdd.label)
+    await m.answer(
+        "Додавання акаунта в пул.\n\nВведіть назву акаунта (для вас). "
+        "Скасування: /cancel"
+    )
+
+
+@dp.message(PoolAdd.label, F.text, NOCMD)
+async def pool_add_label(m: Message, state: FSMContext):
+    await state.update_data(label=m.text.strip()[:40] or "account")
+    await state.set_state(PoolAdd.proxy)
+    await m.answer(
+        "Проксі у форматі socks5://user:pass@host:port або «-», якщо без проксі.\n"
+        "Для кожного акаунта краще свій постійний проксі."
+    )
+
+
+@dp.message(PoolAdd.proxy, F.text, NOCMD)
+async def pool_add_proxy(m: Message, state: FSMContext):
+    raw = m.text.strip()
+    proxy = None
+    if raw != "-":
+        if not valid_proxy(raw):
+            return await m.answer(
+                "Невірний формат. Приклад: socks5://user:pass@1.2.3.4:1080 "
+                "або «-» без проксі."
+            )
+        proxy = raw
+        try:
+            await m.delete()  # у повідомленні можуть бути логін і пароль проксі
+        except Exception:
+            pass
+    await state.update_data(proxy=proxy)
+    await state.set_state(PoolAdd.phone)
+    await m.answer("Номер телефону акаунта у форматі +380XXXXXXXXX:")
+
+
+@dp.message(PoolAdd.phone, F.text, NOCMD)
+async def pool_add_phone(m: Message, state: FSMContext):
+    data = await state.get_data()
+    phone = m.text.strip()
+    client = TelegramClient(
+        StringSession(), API_ID, API_HASH, proxy=parse_proxy(data.get("proxy"))
+    )
+    try:
+        await client.connect()
+        sent = await client.send_code_request(phone)
+    except PhoneNumberInvalidError:
+        await client.disconnect()
+        return await m.answer("Невірний номер. Спробуйте ще раз або /cancel.")
+    except FloodWaitError as e:
+        await client.disconnect()
+        await state.clear()
+        return await m.answer(f"Забагато спроб, зачекайте {e.seconds} сек.")
+    except Exception as e:
+        await client.disconnect()
+        await state.clear()
+        return await m.answer(f"Помилка (перевірте проксі): {e}")
+    pending_pool[m.from_user.id] = {
+        "client": client, "phone": phone, "hash": sent.phone_code_hash,
+        "label": data.get("label", "account"), "proxy": data.get("proxy"),
+    }
+    await state.set_state(PoolAdd.code)
+    await m.answer(
+        "Код надіслано в Telegram цього акаунта. Введіть його <b>через дефіси</b>, "
+        "наприклад <code>1-2-3-4-5</code>.",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(PoolAdd.code, F.text, NOCMD)
+async def pool_add_code(m: Message, state: FSMContext):
+    item = pending_pool.get(m.from_user.id)
+    if not item:
+        await state.clear()
+        return await m.answer("Сесія застаріла. Почніть заново: /pooladd")
+    code = re.sub(r"\D", "", m.text or "")
+    try:
+        await item["client"].sign_in(
+            item["phone"], code, phone_code_hash=item["hash"]
+        )
+    except SessionPasswordNeededError:
+        await state.set_state(PoolAdd.password)
+        return await m.answer("Увімкнено двофакторний захист. Введіть пароль 2FA:")
+    except PhoneCodeInvalidError:
+        return await m.answer("Невірний код. Спробуйте ще раз.")
+    except PhoneCodeExpiredError:
+        await drop_pool_pending(m.from_user.id)
+        await state.clear()
+        return await m.answer("Код закінчився. Почніть заново: /pooladd")
+    except Exception as e:
+        await drop_pool_pending(m.from_user.id)
+        await state.clear()
+        return await m.answer(f"Помилка: {e}")
+    await finish_pool_add(m, state, item)
+
+
+@dp.message(PoolAdd.password, F.text, NOCMD)
+async def pool_add_password(m: Message, state: FSMContext):
+    item = pending_pool.get(m.from_user.id)
+    if not item:
+        await state.clear()
+        return await m.answer("Сесія застаріла. Почніть заново: /pooladd")
+    try:
+        await item["client"].sign_in(password=m.text)
+    except PasswordHashInvalidError:
+        return await m.answer("Невірний пароль. Спробуйте ще раз.")
+    except Exception as e:
+        await drop_pool_pending(m.from_user.id)
+        await state.clear()
+        return await m.answer(f"Помилка: {e}")
+    try:
+        await m.delete()  # прибираємо пароль із чату
+    except Exception:
+        pass
+    await finish_pool_add(m, state, item)
 
 
 # ---------- блокування, FAQ і підтримка ----------
