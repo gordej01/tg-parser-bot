@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import csv
+from collections import deque
 from contextlib import asynccontextmanager
 import html
 import io
@@ -26,7 +27,7 @@ from aiogram.types import (
 )
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import (
     AuthKeyUnregisteredError, ChannelPrivateError, ChatAdminRequiredError,
     FloodWaitError, InviteHashEmptyError, InviteHashExpiredError,
@@ -111,6 +112,7 @@ MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
 POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "200000"))  # ліміт для готових акаунтів
 POOL_JOINS_PER_DAY = int(os.getenv("POOL_JOINS_PER_DAY", "10"))  # вступів у чати на акаунт за добу
+MAX_MONITORS = int(os.getenv("MAX_MONITORS", "20"))  # одночасних моніторингів слів (постійних з'єднань)
 
 # часовой пояс для статистики по часам
 TZ_NAME = os.getenv("STATS_TZ", "Europe/Kyiv")
@@ -192,6 +194,11 @@ db.executescript(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER, chat_id INTEGER, title TEXT, msg_id INTEGER,
         when_ts INTEGER, preview TEXT, status TEXT DEFAULT 'active', ts INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS monitors(
+        user_id INTEGER PRIMARY KEY,
+        keywords TEXT DEFAULT '', chats TEXT DEFAULT '',
+        active INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, ts INTEGER
     );
     """
 )
@@ -597,6 +604,7 @@ async def stats_show(cb: CallbackQuery):
 async def collect(uid, args, progress, st):
     """Собирает юзернеймы и статистику; промежуточный результат хранит в st."""
     pool_id, proxy, joined = None, None, None  # joined: чат, у який вступив акаунт пулу
+    shared = None  # відкритий клієнт моніторингу цього користувача (одна сесія = одне з'єднання)
     if getattr(args, "use_pool", False):
         post = parse_post_link(args.target)
         if post and isinstance(post[0], int):
@@ -612,11 +620,12 @@ async def collect(uid, args, progress, st):
             )
         pool_id, enc, proxy = row
     else:
+        shared = monitor_clients.get(uid)
         _, enc = get_user(uid)
         if not enc:
             raise RuntimeError("Спочатку увійдіть в акаунт: /login")
 
-    client = TelegramClient(
+    client = shared or TelegramClient(
         StringSession(fernet.decrypt(enc).decode()),
         API_ID, API_HASH, flood_sleep_threshold=60, proxy=parse_proxy(proxy),
     )
@@ -737,7 +746,8 @@ async def collect(uid, args, progress, st):
             except Exception:
                 logging.warning("Пул #%s: не вдалося вийти з чату", pool_id)
         pool_busy.discard(pool_id)
-        await client.disconnect()
+        if shared is None:
+            await client.disconnect()
 
 
 # ---------- основные команды ----------
@@ -758,12 +768,13 @@ HELP = (
     "Щоб зібрати тих, хто коментує пост каналу, надішліть посилання на пост "
     "(t.me/канал/123).\n"
     "Після парсингу доступна кнопка «📊 Статистика чату»: топ активних і години піку.\n"
-    "У меню також: аналітика каналу, аудит учасників, пошук чатів за словами "
-    "та відкладені пости.\n"
+    "У меню також: аналітика каналу, аудит учасників, пошук чатів за словами, "
+    "моніторинг ключових слів і відкладені пости.\n"
     "Або вручну: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
     + (f"\n🎁 Новим користувачам: один безкоштовний пробний парсинг "
        f"(до {TRIAL_MESSAGES} повідомлень).\n" if TRIAL_MESSAGES > 0 else "")
-    + "Акаунт має бути учасником чату. Не використовуйте результат для спаму."
+    + "Для власного акаунта ви маєте бути учасником чату. "
+    "Не використовуйте результат для спаму."
 )
 
 
@@ -821,6 +832,7 @@ def welcome_text():
         "",
         "🧰 <b>Інструменти</b>",
         "• пошук чатів і каналів за словами",
+        "• моніторинг ключових слів у ваших чатах зі сповіщеннями",
         "• відкладені пости від вашого акаунта",
         "",
         "🔐 <b>Акаунти</b>",
@@ -831,7 +843,8 @@ def welcome_text():
             "та приватні за запрошенням)"
         )
     lines += [
-        "• свій акаунт: приватні чати й відкладені пости, сесія зашифрована",
+        "• свій акаунт: приватні чати, моніторинг слів і відкладені пости, "
+        "сесія зашифрована",
         "",
         "💰 <b>Тарифи</b>",
     ]
@@ -925,11 +938,11 @@ def cabinet_kb(uid):
     return InlineKeyboardMarkup(inline_keyboard=[
         [_b("👥 Парсинг чатів", "mm:chat"), _b("💬 Коментарі", "mm:comm")],
         [_b("📈 Аналітика каналу", "tl:analytics"), _b("🔬 Аудит учасників", "tl:audit")],
-        [_b("🔎 Пошук чатів", "tl:search"), _b("📅 Відкладені пости", "tl:sched")],
-        [_b("📊 Статистика чату", "mm:stats"), _b("🔍 Мої парсинги", "cab:parses")],
-        [_b("🗂 Мої сесії", "mm:sess"), _b("🎟 Промокод", "cab:promo")],
+        [_b("🔎 Пошук чатів", "tl:search"), _b("🔔 Моніторинг слів", "tl:monitor")],
+        [_b("📅 Відкладені пости", "tl:sched"), _b("📊 Статистика чату", "mm:stats")],
+        [_b("🔍 Мої парсинги", "cab:parses"), _b("🗂 Мої сесії", "mm:sess")],
         [_b("💳 Підписка", "go:buy"), _b("🤝 Реферали", "cab:ref")],
-        [_b("❓ Допомога", "go:faq")],
+        [_b("🎟 Промокод", "cab:promo"), _b("❓ Допомога", "go:faq")],
     ])
 
 
@@ -1265,6 +1278,7 @@ async def got_phone(m: Message, state: FSMContext):
 async def finish_login(m: Message, state: FSMContext, client):
     set_session(m.from_user.id, client.session.save())
     await client.disconnect()
+    await restart_monitor(m.from_user.id)
     pending_logins.pop(m.from_user.id, None)
     await state.clear()
     await m.answer("✅ Акаунт підключено. Тепер доступна команда /parse.")
@@ -1319,6 +1333,8 @@ async def got_password(m: Message, state: FSMContext):
 
 
 async def do_logout(uid):
+    await stop_monitor(uid)
+    mon_set(uid, active=0)
     _, enc = get_user(uid)
     if enc:
         client = TelegramClient(
@@ -1754,6 +1770,7 @@ ADMIN_HELP = (
     "/pool: список готових акаунтів\n"
     "/pooladd: додати акаунт у пул (вхід прямо в боті)\n"
     "/pooldel <id>: видалити акаунт із пулу\n"
+    "/monitors: хто зараз користується моніторингом слів\n"
     "/delpromo КОД: видалити промокод"
 )
 
@@ -2233,6 +2250,7 @@ class Tool(StatesGroup):
     sched_text = State()
     sched_time = State()
     sched_confirm = State()
+    mon_words = State()
 
 
 tool_busy = set()   # user_id, у кого зараз іде інструмент
@@ -2273,6 +2291,10 @@ def tool_target(text):
 async def tool_client(uid, allow_pool=True):
     """Клієнт Telethon: власний акаунт користувача, а без нього (якщо allow_pool)
     акаунт із пулу. Помилки пулу обробляє так само, як парсинг."""
+    shared = monitor_clients.get(uid)
+    if shared is not None:  # одна сесія = одне з'єднання, тож беремо відкритий клієнт
+        yield shared
+        return
     pool_id, proxy = None, None
     _, enc = get_user(uid)
     if not enc:
@@ -2821,6 +2843,12 @@ async def tools_cb(cb: CallbackQuery, state: FSMContext):
             "Потрібен вхід у свій акаунт (/login) і права публікувати в чаті.",
             reply_markup=sched_menu_kb(),
         )
+    if what == "monitor":
+        if not await tool_access(uid, chat_id, need_session=True):
+            return
+        await state.clear()
+        text, kb = mon_screen(uid)
+        return await bot.send_message(chat_id, text, reply_markup=kb)
     if not await tool_access(uid, chat_id):
         return
     await state.clear()
@@ -3027,6 +3055,405 @@ async def sched_got_time(m: Message, state: FSMContext):
     )
 
 
+# ---------- моніторинг ключових слів ----------
+MON_NOTIFY_PER_MIN = 20  # не більше стількох сповіщень на хвилину на користувача
+MON_MAX_WORDS = 10
+MON_MAX_CHATS = 100
+MON_PER_PAGE = 8
+monitor_clients = {}  # user_id -> TelegramClient, що постійно слухає оновлення
+monitor_cfg = {}      # user_id -> {"kw", "chats", "times", "dropped"}
+mon_pick = {}         # user_id -> {"items": [(id, назва, іконка)], "sel": set()}
+
+
+def mon_get(uid):
+    row = db.execute(
+        "SELECT keywords, chats, active, hits FROM monitors WHERE user_id=?", (uid,)
+    ).fetchone()
+    if not row:
+        return {"kw": [], "chats": set(), "active": 0, "hits": 0}
+    kw = [x for x in (row[0] or "").split("\n") if x]
+    chats = {int(x) for x in (row[1] or "").split(",") if x.lstrip("-").isdigit()}
+    return {"kw": kw, "chats": chats, "active": row[2] or 0, "hits": row[3] or 0}
+
+
+def mon_set(uid, keywords=None, chats=None, active=None):
+    db.execute(
+        "INSERT OR IGNORE INTO monitors(user_id, ts) VALUES(?,?)", (uid, int(time.time()))
+    )
+    if keywords is not None:
+        db.execute(
+            "UPDATE monitors SET keywords=? WHERE user_id=?", ("\n".join(keywords), uid)
+        )
+    if chats is not None:
+        db.execute(
+            "UPDATE monitors SET chats=? WHERE user_id=?",
+            (",".join(str(c) for c in sorted(chats)), uid),
+        )
+    if active is not None:
+        db.execute("UPDATE monitors SET active=? WHERE user_id=?", (int(active), uid))
+    db.commit()
+    cfg = monitor_cfg.get(uid)
+    if cfg is not None:  # зміни діють одразу, без перезапуску з'єднання
+        fresh = mon_get(uid)
+        cfg["kw"], cfg["chats"] = fresh["kw"], fresh["chats"]
+
+
+async def mon_notify(uid, text):
+    try:
+        await bot.send_message(uid, text)
+    except Exception:
+        pass
+
+
+async def mon_handle(uid, event):
+    cfg = monitor_cfg.get(uid)
+    if not cfg or event.is_private:  # особисті діалоги не перевіряємо
+        return
+    text = event.raw_text or ""
+    if not text:
+        return
+    if cfg["chats"] and event.chat_id not in cfg["chats"]:
+        return
+    low = text.lower()
+    hit = [k for k in cfg["kw"] if k in low]
+    if not hit:
+        return
+    now = time.time()
+    dq = cfg["times"]
+    while dq and now - dq[0] > 60:
+        dq.popleft()
+    if len(dq) >= MON_NOTIFY_PER_MIN:
+        cfg["dropped"] += 1
+        return
+    dq.append(now)
+    try:
+        chat = await event.get_chat()
+        sender = await event.get_sender()
+    except Exception:
+        chat = sender = None
+    title = (getattr(chat, "title", None) or getattr(chat, "first_name", None) or "чат")
+    uname = getattr(chat, "username", None)
+    cid = str(event.chat_id)
+    if uname:
+        link = f"https://t.me/{uname}/{event.id}"
+    elif cid.startswith("-100"):
+        link = f"https://t.me/c/{cid[4:]}/{event.id}"
+    else:
+        link = None
+    if sender is not None and getattr(sender, "username", None):
+        who = f"@{sender.username}"
+    elif sender is not None:
+        who = html.escape(display_name(sender)) if hasattr(sender, "first_name") else "—"
+    else:
+        who = "—"
+    body = html.escape(text[:300]) + ("…" if len(text) > 300 else "")
+    msg = (f"🔔 <b>{html.escape(', '.join(hit))}</b>\n💬 {html.escape(title)}\n"
+           f"👤 {who}\n\n{body}")
+    if cfg["dropped"]:
+        msg += f"\n\n<i>Через ліміт пропущено збігів: {cfg['dropped']}</i>"
+        cfg["dropped"] = 0
+    kb = (InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="↗️ Відкрити повідомлення", url=link)
+    ]]) if link else None)
+    await bot.send_message(
+        uid, msg, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True
+    )
+    db.execute("UPDATE monitors SET hits=COALESCE(hits,0)+1 WHERE user_id=?", (uid,))
+    db.commit()
+
+
+async def start_monitor(uid):
+    """Піднімає постійне з'єднання. -> None або текст помилки."""
+    if uid in monitor_clients:
+        return None
+    if len(monitor_clients) >= MAX_MONITORS:
+        return "Усі місця для моніторингу зараз зайняті. Спробуйте пізніше."
+    _, enc = get_user(uid)
+    if not enc:
+        return "Спочатку увійдіть у свій акаунт: /login"
+    client = TelegramClient(
+        StringSession(fernet.decrypt(enc).decode()), API_ID, API_HASH,
+        flood_sleep_threshold=60,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            set_session(uid, None)
+            return "Сесія недійсна. Увійдіть заново: /login"
+    except Exception as e:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        return f"Не вдалося підключитися до Telegram ({type(e).__name__})."
+    if uid in monitor_clients or len(monitor_clients) >= MAX_MONITORS:
+        await client.disconnect()
+        return "Усі місця для моніторингу зараз зайняті. Спробуйте пізніше."
+    fresh = mon_get(uid)
+    monitor_cfg[uid] = {
+        "kw": fresh["kw"], "chats": fresh["chats"], "times": deque(), "dropped": 0,
+    }
+
+    async def on_message(event):
+        try:
+            await mon_handle(uid, event)
+        except Exception:
+            logging.exception("Помилка моніторингу")
+
+    client.add_event_handler(on_message, events.NewMessage(incoming=True))
+    monitor_clients[uid] = client
+    return None
+
+
+async def stop_monitor(uid):
+    client = monitor_clients.pop(uid, None)
+    monitor_cfg.pop(uid, None)
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def restart_monitor(uid):
+    """Після нового входу в акаунт: сесія змінилась, з'єднання треба підняти заново."""
+    await stop_monitor(uid)
+    if mon_get(uid)["active"]:
+        err = await start_monitor(uid)
+        if err:
+            mon_set(uid, active=0)
+            await mon_notify(uid, f"⚠️ Моніторинг слів вимкнено: {err}")
+
+
+async def monitor_check(deep=False):
+    """Раз на хвилину: підписка, з'єднання; раз на 10 хвилин: чи не відкликано сесію."""
+    for uid in list(monitor_clients):
+        client = monitor_clients.get(uid)
+        if client is None:
+            continue
+        if not has_sub(uid) or is_banned(uid):
+            await stop_monitor(uid)
+            mon_set(uid, active=0)
+            await mon_notify(
+                uid,
+                "⏸ Моніторинг слів вимкнено: підписка закінчилась. "
+                "Після продовження увімкніть його знову в меню.",
+            )
+            continue
+        try:
+            if not client.is_connected():
+                await client.connect()
+            if deep and not await client.is_user_authorized():
+                await stop_monitor(uid)
+                mon_set(uid, active=0)
+                set_session(uid, None)
+                await mon_notify(
+                    uid, "⚠️ Сесію акаунта відкликано, моніторинг вимкнено. "
+                         "Увійдіть знову: /login"
+                )
+        except Exception:
+            logging.warning("Моніторинг %s: збій перевірки з'єднання", uid)
+
+
+async def monitor_loop():
+    await asyncio.sleep(5)
+    for (uid,) in db.execute("SELECT user_id FROM monitors WHERE active=1").fetchall():
+        if not has_sub(uid) or is_banned(uid):
+            mon_set(uid, active=0)
+            continue
+        err = await start_monitor(uid)
+        if err:
+            mon_set(uid, active=0)
+            await mon_notify(uid, f"⚠️ Моніторинг слів не запущено: {err}")
+        await asyncio.sleep(2)
+    tick = 0
+    while True:
+        await asyncio.sleep(60)
+        tick += 1
+        try:
+            await monitor_check(deep=(tick % 10 == 0))
+        except Exception:
+            logging.exception("Помилка перевірки моніторингів")
+
+
+def mon_screen(uid):
+    cfg = mon_get(uid)
+    running = uid in monitor_clients
+    kw = ", ".join(cfg["kw"]) or "не задано"
+    scope = f"вибрано {len(cfg['chats'])}" if cfg["chats"] else "усі групи й канали акаунта"
+    text = (
+        "🔔 Моніторинг слів\n\n"
+        f"Статус: {'🟢 працює' if running else '⏸ вимкнено'}\n"
+        f"Слова: {kw}\n"
+        f"Чати: {scope}\n"
+        f"Спрацювань: {cfg['hits']}\n\n"
+        "Бот слухає нові повідомлення у ваших групах і каналах від імені вашого "
+        "акаунта й надсилає сюди збіги з посиланням. Особисті діалоги не перевіряються.\n"
+        f"Вільних місць: {max(0, MAX_MONITORS - len(monitor_clients))} із {MAX_MONITORS}"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_b("✏️ Слова", "mn:words"), _b("💬 Чати", "mn:chats")],
+        [_b("⏹ Вимкнути", "mn:off") if running else _b("▶️ Увімкнути", "mn:on")],
+        [_b("⬅️ У меню", "cab:menu")],
+    ])
+    return text, kb
+
+
+async def load_member_chats(uid):
+    async with tool_client(uid, allow_pool=False) as client:
+        items = []
+        async for d in client.iter_dialogs(limit=500):
+            if d.is_group or d.is_channel:
+                items.append((d.id, d.name or "без назви",
+                              "👥" if d.is_group else "📢"))
+        return items
+
+
+def mon_page(uid, page):
+    p = mon_pick[uid]
+    items, sel = p["items"], p["sel"]
+    pages = max(1, (len(items) + MON_PER_PAGE - 1) // MON_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    start = page * MON_PER_PAGE
+    rows = [
+        [_b(f"{'✅' if cid in sel else '⬜'} {icon} {title[:34]}", f"mn:t:{start + i}:{page}")]
+        for i, (cid, title, icon) in enumerate(items[start:start + MON_PER_PAGE])
+    ]
+    nav = []
+    if page > 0:
+        nav.append(_b("⬅️", f"mn:pg:{page - 1}"))
+    nav.append(_b(f"{page + 1}/{pages}", "mn:noop"))
+    if page < pages - 1:
+        nav.append(_b("➡️", f"mn:pg:{page + 1}"))
+    rows.append(nav)
+    rows.append([_b(f"💾 Готово ({len(sel)})", "mn:save"), _b("🌐 Усі чати", "mn:all")])
+    rows.append([_b("⬅️ Назад", "mn:menu")])
+    text = (f"💬 Оберіть чати для моніторингу (вибрано {len(sel)}).\n"
+            "Якщо нічого не вибрано, слухаються всі групи й канали акаунта.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.startswith("mn:"))
+async def mon_cb(cb: CallbackQuery, state: FSMContext):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    parts = cb.data.split(":")
+    what = parts[1]
+    if what == "noop":
+        return await cb.answer()
+    if what == "menu":
+        await state.clear()
+        await cb.answer()
+        text, kb = mon_screen(uid)
+        return await safe_edit(cb.message, text, reply_markup=kb)
+    if not has_sub(uid):
+        return await cb.answer("Потрібна підписка: /buy", show_alert=True)
+    if what == "words":
+        await cb.answer()
+        await state.clear()
+        await state.set_state(Tool.mon_words)
+        return await bot.send_message(
+            chat_id,
+            "✏️ Надішліть слова або фрази через кому (до 10), наприклад: "
+            "куплю, шукаю підрядника, назва вашої компанії. Регістр не враховується.\n"
+            "Скасування: /cancel",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_b("⬅️ Назад", "mn:menu")]]),
+        )
+    if what == "chats":
+        await cb.answer()
+        if not get_user(uid)[1]:
+            return await bot.send_message(chat_id, "Спочатку увійдіть в акаунт: /login")
+
+        async def work(status):
+            items = await load_member_chats(uid)
+            mon_pick[uid] = {"items": items, "sel": set(mon_get(uid)["chats"])}
+            try:
+                await status.delete()
+            except Exception:
+                pass
+
+        await run_guarded(chat_id, uid, work)
+        p = mon_pick.get(uid)
+        if not p:
+            return
+        if not p["items"]:
+            return await bot.send_message(chat_id, "В акаунті немає груп і каналів.")
+        text, kb = mon_page(uid, 0)
+        return await bot.send_message(chat_id, text, reply_markup=kb)
+    if what in ("t", "pg", "all", "save"):
+        p = mon_pick.get(uid)
+        if not p:
+            return await cb.answer("Список застарів, відкрийте «Чати» заново", show_alert=True)
+        if what == "t":
+            idx = int(parts[2])
+            if idx < len(p["items"]):
+                p["sel"].symmetric_difference_update({p["items"][idx][0]})
+            text, kb = mon_page(uid, int(parts[3]))
+            await safe_edit(cb.message, text, reply_markup=kb)
+            return await cb.answer()
+        if what == "pg":
+            text, kb = mon_page(uid, int(parts[2]))
+            await safe_edit(cb.message, text, reply_markup=kb)
+            return await cb.answer()
+        sel = set() if what == "all" else set(p["sel"])
+        if len(sel) > MON_MAX_CHATS:
+            return await cb.answer(f"Забагато чатів (максимум {MON_MAX_CHATS})", show_alert=True)
+        mon_set(uid, chats=sel)
+        mon_pick.pop(uid, None)
+        await cb.answer("Збережено")
+        text, kb = mon_screen(uid)
+        return await safe_edit(cb.message, text, reply_markup=kb)
+    if what == "on":
+        if not mon_get(uid)["kw"]:
+            return await cb.answer("Спочатку задайте слова", show_alert=True)
+        await cb.answer()
+        err = await start_monitor(uid)
+        if err:
+            await bot.send_message(chat_id, f"❌ {err}")
+        else:
+            mon_set(uid, active=1)
+        text, kb = mon_screen(uid)
+        return await safe_edit(cb.message, text, reply_markup=kb)
+    if what == "off":
+        await cb.answer()
+        await stop_monitor(uid)
+        mon_set(uid, active=0)
+        text, kb = mon_screen(uid)
+        return await safe_edit(cb.message, text, reply_markup=kb)
+    await cb.answer()
+
+
+@dp.message(Tool.mon_words, F.text, NOCMD)
+async def mon_got_words(m: Message, state: FSMContext):
+    words = []
+    for w in re.split(r"[,\n;]", m.text):
+        w = w.strip().lower()
+        if 2 <= len(w) <= 60 and w not in words:
+            words.append(w)
+    if not words:
+        return await m.answer(
+            "Напишіть хоча б одне слово (від 2 символів). Кілька розділяйте комою."
+        )
+    await state.clear()
+    mon_set(m.from_user.id, keywords=words[:MON_MAX_WORDS])
+    text, kb = mon_screen(m.from_user.id)
+    await m.answer("✅ Слова збережено.\n\n" + text, reply_markup=kb)
+
+
+@dp.message(Command("monitors"), PRIVATE)
+async def monitors_admin(m: Message):
+    if not is_admin(m):
+        return
+    rows = db.execute(
+        "SELECT user_id, hits FROM monitors WHERE active=1"
+    ).fetchall()
+    lines = [f"🔔 Моніторинги: працює {len(monitor_clients)} із {MAX_MONITORS}"]
+    for uid, hits in rows:
+        mark = "🟢" if uid in monitor_clients else "⚪"
+        lines.append(f"{mark} {name_of(uid)} ({uid}): спрацювань {hits or 0}")
+    await m.answer("\n".join(lines))
+
+
 # ---------- блокування, FAQ і підтримка ----------
 class BanMiddleware(BaseMiddleware):
     """Мовчки відсікає всі дії заблокованих користувачів."""
@@ -3120,11 +3547,14 @@ async def banned_list(m: Message):
 FAQ = (
     "❓ Поширені питання\n\n"
     "1. Як почати?\n"
-    "/login → номер телефону → код із Telegram, який треба вводити через "
-    "дефіси (1-2-3-4-5). Потім надішліть посилання на чат.\n\n"
+    "Просто надішліть посилання на чат. Якщо ви не підключали свій акаунт, "
+    "парсинг піде через готові акаунти бота. Свій акаунт (/login → номер "
+    "телефону → код із Telegram через дефіси 1-2-3-4-5) потрібен для моніторингу "
+    "слів, відкладених постів і чатів із заявками на вступ.\n\n"
     "2. Чому пише, що акаунт не є учасником чату?\n"
-    "Парсинг іде від вашого акаунта, тому ви маєте бути в чаті. Для приватного "
-    "чату спочатку вступіть у нього, а потім надішліть посилання-запрошення.\n\n"
+    "Так буває, коли парсинг іде з вашого власного акаунта: тоді ви маєте бути "
+    "в чаті. Для приватного чату спочатку вступіть у нього, а потім надішліть "
+    "посилання-запрошення. Готові акаунти бота вступають за запрошенням самі.\n\n"
     "3. Чому в списку не всі учасники?\n"
     "Бот збирає тих, хто писав у чаті за обраний період і має @username. "
     "Мовчазні учасники й люди без юзернейма до списку не потрапляють.\n\n"
@@ -3155,7 +3585,9 @@ FAQ = (
     "🔬 Аудит учасників: активні, неактивні, боти й видалені акаунти (файл CSV).\n"
     "🔎 Пошук чатів: публічні чати й канали за словами, список посилань.\n"
     "📅 Відкладені пости: публікація у вибраний чат у вказаний час від вашого "
-    "акаунта (потрібен /login і права публікувати).\n\n"
+    "акаунта (потрібен /login і права публікувати).\n"
+    "🔔 Моніторинг слів: бот слухає нові повідомлення у ваших групах і каналах "
+    "і присилає збіги (потрібен /login, кількість місць обмежена).\n\n"
     "Не знайшли відповіді? /support"
 )
 
@@ -3452,7 +3884,7 @@ async def uah_decide(cb: CallbackQuery):
 
 
 async def main():
-    global _reminder_task, _backup_task, _startup_task
+    global _reminder_task, _backup_task, _startup_task, _monitor_task
     try:
         await bot.set_my_commands([
             BotCommand(command="start", description="Головне меню"),
@@ -3467,6 +3899,7 @@ async def main():
     _reminder_task = asyncio.create_task(reminder_loop())
     _backup_task = asyncio.create_task(backup_loop())
     _startup_task = asyncio.create_task(startup_notice())
+    _monitor_task = asyncio.create_task(monitor_loop())
     await dp.start_polling(bot)
 
 
