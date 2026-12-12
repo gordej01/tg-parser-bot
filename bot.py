@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import csv
+from contextlib import asynccontextmanager
 import html
 import io
 import logging
@@ -11,6 +12,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -32,12 +34,18 @@ from telethon.errors import (
     PasswordHashInvalidError, PhoneCodeExpiredError, PhoneCodeInvalidError,
     PhoneNumberBannedError, PhoneNumberInvalidError, SessionPasswordNeededError,
     UserAlreadyParticipantError, UserChannelsTooMuchError, UserDeactivatedBanError,
-    UsernameInvalidError, UsernameNotOccupiedError,
+    RPCError, UsernameInvalidError, UsernameNotOccupiedError,
 )
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.functions.messages import (
+    CheckChatInviteRequest, DeleteScheduledMessagesRequest, ImportChatInviteRequest,
+)
 from telethon.tl.types import (
-    ChannelParticipantsAdmins, ChatInviteAlready, PeerChannel, User,
+    Channel, ChannelParticipantsAdmins, Chat, ChatInviteAlready, PeerChannel, User,
+    UserStatusLastMonth, UserStatusLastWeek, UserStatusOffline, UserStatusOnline,
+    UserStatusRecently,
 )
 
 load_dotenv()
@@ -178,6 +186,15 @@ db.executescript(
 db.commit()
 add_column("pool_accounts", "joins_day", "TEXT")
 add_column("pool_accounts", "joins_count", "INTEGER DEFAULT 0")
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS scheduled(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER, chat_id INTEGER, title TEXT, msg_id INTEGER,
+        when_ts INTEGER, preview TEXT, status TEXT DEFAULT 'active', ts INTEGER
+    );
+    """
+)
 db.commit()
 
 
@@ -741,6 +758,8 @@ HELP = (
     "Щоб зібрати тих, хто коментує пост каналу, надішліть посилання на пост "
     "(t.me/канал/123).\n"
     "Після парсингу доступна кнопка «📊 Статистика чату»: топ активних і години піку.\n"
+    "У меню також: аналітика каналу, аудит учасників, пошук чатів за словами "
+    "та відкладені пости.\n"
     "Або вручну: /parse &lt;чат&gt; --days 30 [--limit 0] [--keep-admins] [--keep-bots]\n\n"
     + (f"\n🎁 Новим користувачам: один безкоштовний пробний парсинг "
        f"(до {TRIAL_MESSAGES} повідомлень).\n" if TRIAL_MESSAGES > 0 else "")
@@ -885,6 +904,8 @@ def _b(text, data):
 def cabinet_kb(uid):
     return InlineKeyboardMarkup(inline_keyboard=[
         [_b("👥 Парсинг чатів", "mm:chat"), _b("💬 Коментарі", "mm:comm")],
+        [_b("📈 Аналітика каналу", "tl:analytics"), _b("🔬 Аудит учасників", "tl:audit")],
+        [_b("🔎 Пошук чатів", "tl:search"), _b("📅 Відкладені пости", "tl:sched")],
         [_b("📊 Статистика чату", "mm:stats"), _b("🔍 Мої парсинги", "cab:parses")],
         [_b("🗂 Мої сесії", "mm:sess"), _b("🎟 Промокод", "cab:promo")],
         [_b("💳 Підписка", "go:buy"), _b("🤝 Реферали", "cab:ref")],
@@ -907,7 +928,8 @@ def my_parses_text(uid, limit=5):
 
 
 @dp.message(Command("menu", "me", "cabinet"), PRIVATE)
-async def cabinet(m: Message):
+async def cabinet(m: Message, state: FSMContext):
+    await state.clear()
     touch_user(m.from_user)
     uid = m.from_user.id
     await m.answer(cabinet_text(uid), reply_markup=cabinet_kb(uid), parse_mode="HTML")
@@ -921,6 +943,7 @@ async def cabinet_cb(cb: CallbackQuery, state: FSMContext):
         InlineKeyboardButton(text="⬅️ У кабінет", callback_data="cab:menu")
     ]])
     if what == "menu":
+        await state.clear()
         touch_user(cb.from_user)
         try:
             await cb.message.edit_text(
@@ -2182,6 +2205,808 @@ async def pool_add_password(m: Message, state: FSMContext):
     await finish_pool_add(m, state, item)
 
 
+# ---------- інструменти: пошук чатів, аналітика, аудит, відкладені пости ----------
+class Tool(StatesGroup):
+    search = State()
+    analytics = State()
+    audit = State()
+    sched_text = State()
+    sched_time = State()
+    sched_confirm = State()
+
+
+tool_busy = set()   # user_id, у кого зараз іде інструмент
+tool_pending = {}   # user_id -> дані для кнопок після введення (пошук, аналітика)
+sched_chats = {}    # user_id -> {"ts": ..., "items": [(id, назва, іконка)]}
+AUDIT_MAX = 10000   # скільки учасників максимум перевіряємо
+SCHED_PER_PAGE = 8
+SCHED_TTL = 300     # секунд, поки список чатів вважається свіжим
+
+
+def fmt_num(n):
+    return f"{int(n):,}".replace(",", " ")
+
+
+def back_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[_b("⬅️ У меню", "cab:menu")]])
+
+
+async def safe_edit(msg, text, **kw):
+    try:
+        await msg.edit_text(text, **kw)
+    except Exception:
+        pass
+
+
+def tool_target(text):
+    """@username або посилання на чат/канал; для посилання на пост бере канал."""
+    t = (text or "").strip()
+    if not LINK_RE.match(t):
+        return None
+    post = parse_post_link(t)
+    if post:
+        return ("@" + post[0]) if isinstance(post[0], str) else None
+    return t
+
+
+@asynccontextmanager
+async def tool_client(uid, allow_pool=True):
+    """Клієнт Telethon: власний акаунт користувача, а без нього (якщо allow_pool)
+    акаунт із пулу. Помилки пулу обробляє так само, як парсинг."""
+    pool_id, proxy = None, None
+    _, enc = get_user(uid)
+    if not enc:
+        if not allow_pool:
+            raise RuntimeError("Спочатку увійдіть у свій акаунт: /login")
+        row = pool_pick()
+        if not row:
+            raise RuntimeError(
+                "Усі готові акаунти зараз зайняті, спробуйте за кілька хвилин."
+            )
+        pool_id, enc, proxy = row
+    client = TelegramClient(
+        StringSession(fernet.decrypt(enc).decode()),
+        API_ID, API_HASH, flood_sleep_threshold=60, proxy=parse_proxy(proxy),
+    )
+    if pool_id:
+        pool_busy.add(pool_id)
+        db.execute(
+            "UPDATE pool_accounts SET last_used=?, uses=uses+1 WHERE id=?",
+            (int(time.time()), pool_id),
+        )
+        db.commit()
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            if pool_id:
+                pool_mark(pool_id, "dead")
+                await notify_problem(
+                    f"pool{pool_id}", f"⚠️ Пул: акаунт #{pool_id} розлогінено."
+                )
+                raise RuntimeError("Готовий акаунт тимчасово недоступний, спробуйте ще раз.")
+            set_session(uid, None)
+            raise RuntimeError("Сесія недійсна. Увійдіть заново: /login")
+        yield client
+    except FloodWaitError as e:
+        if pool_id:
+            pool_mark(pool_id, "cooldown", e.seconds)
+        raise
+    except (AuthKeyUnregisteredError, UserDeactivatedBanError, PhoneNumberBannedError):
+        if pool_id:
+            pool_mark(pool_id, "dead")
+            await notify_problem(
+                f"pool{pool_id}", f"🚫 Пул: акаунт #{pool_id} заблоковано або відкликано."
+            )
+            raise RuntimeError("Готовий акаунт тимчасово недоступний, спробуйте ще раз.")
+        set_session(uid, None)
+        raise RuntimeError("Сесія недійсна. Увійдіть заново: /login")
+    finally:
+        pool_busy.discard(pool_id)
+        await client.disconnect()
+
+
+async def tool_access(uid, chat_id, need_session=False):
+    """Підписка + акаунт (свій або готовий з пулу). Сам пише причину відмови."""
+    if not has_sub(uid):
+        await bot.send_message(chat_id, "Ця функція доступна за підпискою: /buy")
+        return False
+    if not get_user(uid)[1] and (need_session or not pool_available()):
+        await bot.send_message(chat_id, "Спочатку увійдіть в акаунт: /login")
+        return False
+    return True
+
+
+async def run_guarded(chat_id, uid, work):
+    """Один інструмент на користувача за раз; помилки показує в чаті."""
+    if uid in busy_users or uid in tool_busy:
+        return await bot.send_message(
+            chat_id, "⚠️ У вас уже йде операція. Дочекайтесь завершення."
+        )
+    tool_busy.add(uid)
+    status_msg = await bot.send_message(chat_id, "⏳ Виконую…")
+    try:
+        async with sem:
+            await work(status_msg)
+    except FloodWaitError as e:
+        await safe_edit(status_msg, f"Telegram просить зачекати {e.seconds} сек.")
+    except RuntimeError as e:
+        await safe_edit(status_msg, f"❌ {e}")
+    except RPCError as e:
+        await safe_edit(status_msg, f"❌ Telegram відхилив запит: {type(e).__name__}")
+    except Exception as e:
+        logging.exception("Помилка інструмента")
+        await notify_problem(
+            f"tool:{type(e).__name__}",
+            f"⚠️ Помилка інструмента у {name_of(uid)} ({uid}): {type(e).__name__}: {e}",
+        )
+        await safe_edit(status_msg, "❌ Сталася помилка. Спробуйте пізніше.")
+    finally:
+        tool_busy.discard(uid)
+
+
+# ----- пошук чатів за словами -----
+async def search_work(status, chat_id, uid, queries, kind):
+    found = {}
+    async with tool_client(uid) as client:
+        for i, q in enumerate(queries, 1):
+            await safe_edit(status, f"⏳ Шукаю «{q}» ({i}/{len(queries)})")
+            try:
+                res = await client(SearchRequest(q=q, limit=100))
+            except FloodWaitError:
+                raise
+            except RPCError:
+                continue
+            for ch in res.chats:
+                if not getattr(ch, "username", None):
+                    continue  # лише публічні, у яких є посилання
+                is_channel = bool(getattr(ch, "broadcast", False))
+                if kind == "g" and is_channel:
+                    continue
+                if kind == "c" and not is_channel:
+                    continue
+                found.setdefault(ch.id, ch)
+            await asyncio.sleep(1)
+    if not found:
+        return await safe_edit(status, "Нічого не знайдено. Спробуйте інші слова.")
+    items = sorted(
+        found.values(), key=lambda c: -(getattr(c, "participants_count", None) or 0)
+    )
+    lines = [f"🔎 <b>Знайдено: {len(items)}</b> ({html.escape(', '.join(queries))})", ""]
+    for i, ch in enumerate(items[:25], 1):
+        icon = "📢" if getattr(ch, "broadcast", False) else "👥"
+        cnt = getattr(ch, "participants_count", None)
+        lines.append(
+            f"{i}. {icon} {html.escape((ch.title or '')[:50])}"
+            + (f" · {fmt_num(cnt)}" if cnt else "")
+            + f"\nhttps://t.me/{ch.username}"
+        )
+    if len(items) > 25:
+        lines.append(f"\n…і ще {len(items) - 25} у файлі")
+    await bot.send_message(
+        chat_id, "\n".join(lines)[:4000], parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+    await bot.send_document(
+        chat_id,
+        BufferedInputFile(
+            "\n".join(f"https://t.me/{c.username}" for c in items).encode("utf-8"),
+            "chats_search.txt",
+        ),
+        caption="Усі посилання списком (можна одразу парсити)",
+    )
+    await safe_edit(status, f"✅ Знайдено: {len(items)}")
+
+
+# ----- аналітика каналу -----
+def analytics_report(title, username, days, subs, posts, link):
+    """posts: список dict(id, date, views, forwards, reactions, text). -> HTML."""
+    esc = html.escape
+    head = [f"📈 <b>Аналітика: {esc(title)}</b>"]
+    if username:
+        head.append(f"@{username}")
+    head.append(f"Період: {days} днів")
+    if not posts:
+        return "\n".join(
+            head + ["", f"👥 Підписників: {fmt_num(subs)}", "Публікацій за період немає."]
+        )
+    n = len(posts)
+    views = [p["views"] for p in posts]
+    total_v = sum(views)
+    avg, med = total_v / n, median(views)
+    fw = sum(p["forwards"] for p in posts)
+    rx = sum(p["reactions"] for p in posts)
+    lines = head + [
+        "",
+        f"👥 Підписників: <b>{fmt_num(subs)}</b>",
+        f"📝 Публікацій: <b>{n}</b> (≈{n / days:.1f} на день, ≈{n / days * 7:.1f} на тиждень)",
+        f"👁 Перегляди: у середньому <b>{fmt_num(avg)}</b>, "
+        f"медіана {fmt_num(med)}, усього {fmt_num(total_v)}",
+    ]
+    if subs:
+        lines.append(f"📊 Охоплення посту: <b>{avg * 100 / subs:.1f}%</b> від підписників")
+    lines.append(
+        f"🔁 Репости: {fmt_num(fw)}" + (f" · ❤️ Реакції: {fmt_num(rx)}" if rx else "")
+    )
+    by_hour = {}
+    for p in posts:
+        by_hour.setdefault(p["date"].astimezone(TZ).hour, []).append(p["views"])
+    best = max(by_hour, key=lambda h: sum(by_hour[h]) / len(by_hour[h]))
+    lines.append(
+        f"⏰ Найкращий час публікації: {best:02d}:00–{(best + 1) % 24:02d}:00 "
+        f"({TZ_NAME}), у середньому {fmt_num(sum(by_hour[best]) / len(by_hour[best]))} переглядів"
+    )
+    lines += ["", "🏆 <b>Топ-5 постів за переглядами</b>"]
+    for i, p in enumerate(sorted(posts, key=lambda p: -p["views"])[:5], 1):
+        txt = esc(p["text"][:50]) or "[медіа]"
+        lines.append(f'{i}. {fmt_num(p["views"])} 👁 · <a href="{link(p["id"])}">{txt}</a>')
+    return "\n".join(lines)
+
+
+def analytics_csv(posts, link):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["date", "views", "forwards", "reactions", "link", "text"])
+    for p in sorted(posts, key=lambda p: p["date"], reverse=True):
+        w.writerow([
+            p["date"].astimezone(TZ).strftime("%Y-%m-%d %H:%M"), p["views"],
+            p["forwards"], p["reactions"], link(p["id"]), p["text"][:200],
+        ])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+async def analytics_work(status, chat_id, uid, target, days):
+    if invite_hash(target) and not get_user(uid)[1]:
+        raise RuntimeError("Для приватних каналів увійдіть у свій акаунт: /login")
+    async with tool_client(uid) as client:
+        entity = await resolve_entity(client, target)
+        if not getattr(entity, "broadcast", False):
+            raise RuntimeError(
+                "Аналітика працює для каналів. Для групи скористайтеся "
+                "«Статистикою чату» після парсингу."
+            )
+        full = await client(GetFullChannelRequest(entity))
+        subs = getattr(full.full_chat, "participants_count", None) or 0
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        posts = []
+        async for msg in client.iter_messages(entity, limit=3000):
+            if msg.date < cutoff:
+                break
+            if getattr(msg, "action", None):
+                continue
+            rx = 0
+            if getattr(msg, "reactions", None) and msg.reactions.results:
+                rx = sum(r.count for r in msg.reactions.results)
+            posts.append({
+                "id": msg.id, "date": msg.date, "views": msg.views or 0,
+                "forwards": msg.forwards or 0, "reactions": rx,
+                "text": (msg.message or "").strip().replace("\n", " "),
+            })
+            if len(posts) % 200 == 0:
+                await safe_edit(status, f"⏳ Прочитано постів: {len(posts)}")
+    title = getattr(entity, "title", None) or target
+    username = getattr(entity, "username", None)
+    ent_id = entity.id
+
+    def link(mid):
+        return f"https://t.me/{username}/{mid}" if username else f"https://t.me/c/{ent_id}/{mid}"
+
+    await bot.send_message(
+        chat_id, analytics_report(title, username, days, subs, posts, link),
+        parse_mode="HTML", disable_web_page_preview=True,
+    )
+    if posts:
+        await bot.send_document(
+            chat_id,
+            BufferedInputFile(
+                analytics_csv(posts, link), f"analytics_{sanitize_filename(title)}.csv"
+            ),
+            caption="Усі пости за період",
+        )
+    await safe_edit(status, "✅ Готово")
+
+
+# ----- аудит учасників -----
+def seen_bucket(u):
+    """online / recent (до ~3 днів) / week / month / old (давно або приховано)."""
+    s = getattr(u, "status", None)
+    if isinstance(s, UserStatusOnline):
+        return "online"
+    if isinstance(s, UserStatusRecently):
+        return "recent"
+    if isinstance(s, UserStatusLastWeek):
+        return "week"
+    if isinstance(s, UserStatusLastMonth):
+        return "month"
+    if isinstance(s, UserStatusOffline):
+        d = (datetime.now(timezone.utc) - s.was_online).days
+        return "recent" if d < 3 else "week" if d < 7 else "month" if d < 30 else "old"
+    return "old"
+
+
+def audit_report(title, total_known, c):
+    n = c["scanned"] or 1
+
+    def pct(x):
+        return f"{x * 100 / n:.1f}%"
+
+    if total_known and total_known > c["scanned"]:
+        scanned = (f"Перевірено {fmt_num(c['scanned'])} із {fmt_num(total_known)} "
+                   "(Telegram віддає не весь список великих чатів)")
+    else:
+        scanned = f"Перевірено учасників: <b>{fmt_num(c['scanned'])}</b>"
+    return "\n".join([
+        f"🔬 <b>Аудит учасників: {html.escape(title)}</b>",
+        "",
+        scanned,
+        "",
+        f"🟢 Активні (в мережі до 7 днів): {fmt_num(c['active'])} ({pct(c['active'])})",
+        f"🟡 Були в мережі в межах місяця: {fmt_num(c['month'])} ({pct(c['month'])})",
+        f"🔴 Неактивні (понад місяць або приховано): {fmt_num(c['inactive'])} ({pct(c['inactive'])})",
+        f"🤖 Боти: {fmt_num(c['bots'])} ({pct(c['bots'])})",
+        f"👻 Видалені акаунти: {fmt_num(c['deleted'])} ({pct(c['deleted'])})",
+        "",
+        f"🚫 Без юзернейма: {fmt_num(c['no_username'])}",
+        f"⭐ Premium: {fmt_num(c['premium'])}",
+        "",
+        "ℹ️ Telegram показує час візиту наближено, а якщо користувач його "
+        "приховав, акаунт потрапляє в «неактивні». У файлі кожен акаунт з категорією.",
+    ])
+
+
+async def audit_work(status, chat_id, uid, target):
+    if invite_hash(target) and not get_user(uid)[1]:
+        raise RuntimeError("Для приватних чатів увійдіть у свій акаунт: /login")
+    c = {"scanned": 0, "deleted": 0, "bots": 0, "active": 0, "month": 0,
+         "inactive": 0, "no_username": 0, "premium": 0}
+    rows, total_known = [], None
+    async with tool_client(uid) as client:
+        entity = await resolve_entity(client, target)
+        title = getattr(entity, "title", None) or target
+        try:
+            total_known = (await client.get_participants(entity, limit=0)).total
+            async for u in client.iter_participants(entity, limit=AUDIT_MAX):
+                c["scanned"] += 1
+                name = " ".join(x for x in (u.first_name, u.last_name) if x)
+                uname = f"@{u.username}" if u.username else ""
+                if getattr(u, "deleted", False):
+                    c["deleted"] += 1
+                    cat = "deleted"
+                elif getattr(u, "bot", False):
+                    c["bots"] += 1
+                    cat = "bot"
+                else:
+                    bucket = seen_bucket(u)
+                    cat = ("active" if bucket in ("online", "recent", "week")
+                           else "month" if bucket == "month" else "inactive")
+                    c[cat] += 1
+                    if not u.username:
+                        c["no_username"] += 1
+                    if getattr(u, "premium", False):
+                        c["premium"] += 1
+                rows.append((u.id, uname, name, cat))
+                if c["scanned"] % 500 == 0:
+                    await safe_edit(status, f"⏳ Перевірено: {c['scanned']}")
+        except ChatAdminRequiredError:
+            raise RuntimeError(
+                "Telegram не віддає список учасників цього чату: для каналів і груп "
+                "із прихованим списком потрібні права адміністратора."
+            )
+        except ChannelPrivateError:
+            raise RuntimeError(
+                "Чат закритий. Для приватних чатів увійдіть у свій акаунт "
+                "і вступіть у чат: /login"
+            )
+    if not rows:
+        return await safe_edit(status, "Учасників не знайдено.")
+    await bot.send_message(
+        chat_id, audit_report(title, total_known, c), parse_mode="HTML"
+    )
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "username", "name", "category"])
+    w.writerows(rows)
+    await bot.send_document(
+        chat_id,
+        BufferedInputFile(
+            buf.getvalue().encode("utf-8-sig"), f"audit_{sanitize_filename(title)}.csv"
+        ),
+        caption="Категорії: active, month, inactive, bot, deleted",
+    )
+    await safe_edit(status, "✅ Готово")
+
+
+# ----- відкладені пости -----
+def parse_when(text):
+    """ДД.ММ.РРРР ГГ:ХХ (або ДД.ММ ГГ:ХХ) у часовому поясі TZ -> aware datetime або None."""
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    now = datetime.now(TZ)
+    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M"):
+        try:
+            dt = datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+        if fmt == "%d.%m %H:%M":
+            try:
+                dt = dt.replace(year=now.year)
+            except ValueError:
+                return None
+            if dt.replace(tzinfo=TZ) <= now:
+                dt = dt.replace(year=now.year + 1)
+        return dt.replace(tzinfo=TZ)
+    return None
+
+
+def when_text(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%d.%m.%Y %H:%M")
+
+
+def sched_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_b("➕ Новий пост", "sc:new"), _b("📋 Заплановані", "sc:list")],
+        [_b("⬅️ У меню", "cab:menu")],
+    ])
+
+
+async def load_postable_chats(uid):
+    """Чати й канали, де акаунт може публікувати."""
+    async with tool_client(uid, allow_pool=False) as client:
+        items = []
+        async for d in client.iter_dialogs(limit=500):
+            e = d.entity
+            if isinstance(e, Channel):
+                if e.left:
+                    continue
+                if e.broadcast:
+                    ok = bool(e.creator or (e.admin_rights and e.admin_rights.post_messages))
+                else:
+                    ok = True
+                icon = "📢" if e.broadcast else "👥"
+            elif isinstance(e, Chat):
+                ok = not (e.left or e.deactivated)
+                icon = "👥"
+            else:
+                continue
+            if ok:
+                items.append((d.id, d.name or "без назви", icon))
+        return items
+
+
+async def find_dialog_entity(client, cid):
+    async for d in client.iter_dialogs():
+        if d.id == cid:
+            return d.entity
+    return None
+
+
+def sched_page(uid, page):
+    items = sched_chats[uid]["items"]
+    pages = max(1, (len(items) + SCHED_PER_PAGE - 1) // SCHED_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    start = page * SCHED_PER_PAGE
+    rows = [
+        [_b(f"{icon} {title[:40]}", f"sc:pick:{start + i}")]
+        for i, (_, title, icon) in enumerate(items[start:start + SCHED_PER_PAGE])
+    ]
+    nav = []
+    if page > 0:
+        nav.append(_b("⬅️", f"sc:pg:{page - 1}"))
+    nav.append(_b(f"{page + 1}/{pages}", "sc:noop"))
+    if page < pages - 1:
+        nav.append(_b("➡️", f"sc:pg:{page + 1}"))
+    rows.append(nav)
+    rows.append([_b("🔄 Оновити", "sc:refresh"), _b("⬅️ Назад", "sc:menu")])
+    return "📅 Оберіть чат або канал для публікації:", InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def open_sched_chats(chat_id, uid, force=False):
+    c = sched_chats.get(uid)
+    if force or not c or time.time() - c["ts"] > SCHED_TTL:
+        async def work(status):
+            sched_chats[uid] = {"ts": time.time(), "items": await load_postable_chats(uid)}
+            try:
+                await status.delete()
+            except Exception:
+                pass
+        await run_guarded(chat_id, uid, work)
+    c = sched_chats.get(uid)
+    if not c:
+        return
+    if not c["items"]:
+        return await bot.send_message(
+            chat_id, "Не знайдено чатів і каналів, де ви можете публікувати.",
+            reply_markup=sched_menu_kb(),
+        )
+    text, kb = sched_page(uid, 0)
+    await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+async def sched_create(status, uid, d):
+    when = datetime.fromtimestamp(d["sc_when"], timezone.utc)
+    async with tool_client(uid, allow_pool=False) as client:
+        entity = await find_dialog_entity(client, d["sc_chat"])
+        if entity is None:
+            raise RuntimeError("Чат не знайдено серед ваших діалогів.")
+        try:
+            sent = await client.send_message(
+                entity, d["sc_text"], schedule=when, parse_mode=None
+            )
+        except FloodWaitError:
+            raise
+        except RPCError as e:
+            raise RuntimeError(
+                f"Telegram не прийняв відкладений пост ({type(e).__name__}). "
+                "Перевірте, чи є у вас права публікувати в цьому чаті."
+            )
+    db.execute(
+        "INSERT INTO scheduled(user_id, chat_id, title, msg_id, when_ts, preview, ts) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (uid, d["sc_chat"], d["sc_title"], sent.id, d["sc_when"],
+         d["sc_text"][:100], int(time.time())),
+    )
+    db.commit()
+    await safe_edit(
+        status,
+        f"✅ Заплановано: {d['sc_title']}\n🕒 {when_text(d['sc_when'])} ({TZ_NAME})\n\n"
+        "Telegram опублікує пост сам, бот для цього працювати не повинен.",
+    )
+
+
+async def sched_delete(status, uid, row_id):
+    row = db.execute(
+        "SELECT chat_id, msg_id FROM scheduled WHERE id=? AND user_id=? AND status='active'",
+        (row_id, uid),
+    ).fetchone()
+    if not row:
+        raise RuntimeError("Пост не знайдено або вже опублікований.")
+    cid, msg_id = row
+    async with tool_client(uid, allow_pool=False) as client:
+        entity = await find_dialog_entity(client, cid)
+        if entity is None:
+            raise RuntimeError("Чат не знайдено серед ваших діалогів.")
+        await client(DeleteScheduledMessagesRequest(peer=entity, id=[msg_id]))
+    db.execute("UPDATE scheduled SET status='cancelled' WHERE id=?", (row_id,))
+    db.commit()
+    await safe_edit(status, "🗑 Відкладений пост скасовано.")
+
+
+def sched_list(uid):
+    rows = db.execute(
+        "SELECT id, title, when_ts, preview FROM scheduled "
+        "WHERE user_id=? AND status='active' AND when_ts>? ORDER BY when_ts LIMIT 10",
+        (uid, int(time.time())),
+    ).fetchall()
+    if not rows:
+        return "Запланованих постів немає.", sched_menu_kb()
+    lines = ["📋 Заплановані пости\n"]
+    kb = []
+    for i, (rid, title, ts, preview) in enumerate(rows, 1):
+        short = preview.replace("\n", " ")[:60]
+        lines.append(f"{i}. {when_text(ts)} · {title}\n   «{short}»")
+        kb.append([_b(f"🗑 Скасувати №{i}", f"sc:del:{rid}")])
+    kb.append([_b("⬅️ Назад", "sc:menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+# ----- кнопки й діалоги -----
+@dp.callback_query(F.data.startswith("tl:"))
+async def tools_cb(cb: CallbackQuery, state: FSMContext):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    what = cb.data.split(":", 1)[1]
+    await cb.answer()
+    if what == "sched":
+        return await bot.send_message(
+            chat_id,
+            "📅 Відкладені пости\n\nБот ставить відкладену відправку від імені вашого "
+            "акаунта: Telegram сам опублікує пост у вказаний час, навіть якщо бот вимкнено. "
+            "Потрібен вхід у свій акаунт (/login) і права публікувати в чаті.",
+            reply_markup=sched_menu_kb(),
+        )
+    if not await tool_access(uid, chat_id):
+        return
+    await state.clear()
+    if what == "search":
+        await state.set_state(Tool.search)
+        text = ("🔎 Пошук чатів\n\nНапишіть слово або кілька через кому (до 5), "
+                "наприклад: крипта, nft, трейдинг. Бот знайде публічні чати й "
+                "канали та надішле список посилань.")
+    elif what == "analytics":
+        await state.set_state(Tool.analytics)
+        text = ("📈 Аналітика каналу\n\nНадішліть @username або посилання на канал. "
+                "Покажу підписників, перегляди, частоту публікацій і найкращі пости.")
+    elif what == "audit":
+        await state.set_state(Tool.audit)
+        text = ("🔬 Аудит учасників\n\nНадішліть посилання на групу або чат. Покажу, скільки "
+                "учасників активних і неактивних, ботів і видалених акаунтів, і надішлю "
+                "файл зі списком.")
+    else:
+        return
+    await bot.send_message(chat_id, text + "\n\nСкасування: /cancel", reply_markup=back_kb())
+
+
+@dp.message(Tool.search, F.text, NOCMD)
+async def search_query(m: Message, state: FSMContext):
+    queries = [q.strip() for q in re.split(r"[,\n;]", m.text) if len(q.strip()) >= 2][:5]
+    if not queries:
+        return await m.answer(
+            "Напишіть хоча б одне слово (від 2 символів). Кілька слів розділяйте комою."
+        )
+    await state.clear()
+    tool_pending[m.from_user.id] = {"queries": queries}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_b("Усі", "sr:all"), _b("👥 Групи", "sr:g"), _b("📢 Канали", "sr:c")],
+        [_b("✖️ Скасувати", "cab:menu")],
+    ])
+    await m.answer("Пошук: " + ", ".join(queries) + "\n\nЩо шукати?", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("sr:"))
+async def search_run(cb: CallbackQuery):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    p = tool_pending.pop(uid, None)
+    if not p or "queries" not in p:
+        return await cb.answer("Надішліть запит заново", show_alert=True)
+    kind = cb.data.split(":", 1)[1]
+    await cb.answer()
+    if not await tool_access(uid, chat_id):
+        return
+    await run_guarded(
+        chat_id, uid, lambda status: search_work(status, chat_id, uid, p["queries"], kind)
+    )
+
+
+@dp.message(Tool.analytics, F.text, NOCMD)
+async def analytics_target(m: Message, state: FSMContext):
+    target = tool_target(m.text)
+    if not target:
+        return await m.answer(
+            "Надішліть @username або посилання на канал (t.me/назва)."
+        )
+    await state.clear()
+    tool_pending[m.from_user.id] = {"target": target}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_b("7 днів", "an:7"), _b("30 днів", "an:30"), _b("90 днів", "an:90")],
+        [_b("✖️ Скасувати", "cab:menu")],
+    ])
+    await m.answer(f"Канал: {target}\n\nЗа який період порахувати?", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("an:"))
+async def analytics_run(cb: CallbackQuery):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    p = tool_pending.pop(uid, None)
+    if not p or "target" not in p:
+        return await cb.answer("Надішліть посилання на канал заново", show_alert=True)
+    days = int(cb.data.split(":", 1)[1])
+    await cb.answer()
+    if not await tool_access(uid, chat_id):
+        return
+    await run_guarded(
+        chat_id, uid, lambda status: analytics_work(status, chat_id, uid, p["target"], days)
+    )
+
+
+@dp.message(Tool.audit, F.text, NOCMD)
+async def audit_target(m: Message, state: FSMContext):
+    target = tool_target(m.text)
+    if not target:
+        return await m.answer(
+            "Надішліть @username або посилання на чат (t.me/назва чи t.me/+...)."
+        )
+    await state.clear()
+    uid, chat_id = m.from_user.id, m.chat.id
+    if not await tool_access(uid, chat_id):
+        return
+    await run_guarded(
+        chat_id, uid, lambda status: audit_work(status, chat_id, uid, target)
+    )
+
+
+@dp.callback_query(F.data.startswith("sc:"))
+async def sched_cb(cb: CallbackQuery, state: FSMContext):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    parts = cb.data.split(":")
+    what = parts[1]
+    if what == "noop":
+        return await cb.answer()
+    if what == "menu":
+        await state.clear()
+        await cb.answer()
+        return await safe_edit(
+            cb.message, "📅 Відкладені пости\n\nОберіть дію:", reply_markup=sched_menu_kb()
+        )
+    if what in ("new", "refresh"):
+        await cb.answer()
+        if not await tool_access(uid, chat_id, need_session=True):
+            return
+        await state.clear()
+        return await open_sched_chats(chat_id, uid, force=(what == "refresh"))
+    if what == "pg":
+        if uid not in sched_chats:
+            return await cb.answer("Список застарів, відкрийте заново", show_alert=True)
+        text, kb = sched_page(uid, int(parts[2]))
+        await safe_edit(cb.message, text, reply_markup=kb)
+        return await cb.answer()
+    if what == "pick":
+        c, idx = sched_chats.get(uid), int(parts[2])
+        if not c or idx >= len(c["items"]):
+            return await cb.answer("Список застарів, відкрийте заново", show_alert=True)
+        cid, title, _ = c["items"][idx]
+        await state.clear()
+        await state.update_data(sc_chat=cid, sc_title=title)
+        await state.set_state(Tool.sched_text)
+        await cb.answer()
+        return await bot.send_message(
+            chat_id,
+            f"Чат: {title}\n\nНадішліть текст поста (до 4096 символів, без форматування "
+            "і медіа). Скасування: /cancel",
+        )
+    if what == "list":
+        await cb.answer()
+        text, kb = sched_list(uid)
+        return await bot.send_message(chat_id, text, reply_markup=kb)
+    if what == "del":
+        await cb.answer()
+        if not await tool_access(uid, chat_id, need_session=True):
+            return
+        return await run_guarded(
+            chat_id, uid, lambda status: sched_delete(status, uid, int(parts[2]))
+        )
+    if what == "x":
+        await state.clear()
+        await cb.answer("Скасовано")
+        return await safe_edit(cb.message, "Скасовано.")
+    if what == "ok":
+        data = await state.get_data()
+        if not all(k in data for k in ("sc_chat", "sc_title", "sc_text", "sc_when")):
+            await state.clear()
+            return await cb.answer("Дані застаріли, почніть заново", show_alert=True)
+        await cb.answer()
+        await state.clear()
+        await safe_edit(cb.message, "Запит прийнято.")
+        return await run_guarded(
+            chat_id, uid, lambda status: sched_create(status, uid, data)
+        )
+    await cb.answer()
+
+
+@dp.message(Tool.sched_text, F.text, NOCMD)
+async def sched_got_text(m: Message, state: FSMContext):
+    text = m.text.strip()
+    if not text or len(text) > 4096:
+        return await m.answer("Текст має бути від 1 до 4096 символів. Спробуйте ще раз.")
+    await state.update_data(sc_text=text)
+    await state.set_state(Tool.sched_time)
+    example = (datetime.now(TZ) + timedelta(days=1)).strftime("%d.%m.%Y 18:00")
+    await m.answer(
+        f"Коли опублікувати? Формат: ДД.ММ.РРРР ГГ:ХХ (час {TZ_NAME}).\n"
+        f"Наприклад: {example}"
+    )
+
+
+@dp.message(Tool.sched_time, F.text, NOCMD)
+async def sched_got_time(m: Message, state: FSMContext):
+    when = parse_when(m.text)
+    if not when:
+        return await m.answer("Не зрозумів дату. Формат: ДД.ММ.РРРР ГГ:ХХ, наприклад 25.12.2026 18:30")
+    now = datetime.now(TZ)
+    if when < now + timedelta(minutes=2):
+        return await m.answer("Час має бути щонайменше через 2 хвилини від зараз.")
+    if when > now + timedelta(days=360):
+        return await m.answer("Telegram дозволяє відкладати не далі ніж на рік.")
+    await state.update_data(sc_when=int(when.timestamp()))
+    await state.set_state(Tool.sched_confirm)
+    d = await state.get_data()
+    preview = d["sc_text"][:500] + ("…" if len(d["sc_text"]) > 500 else "")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        _b("✅ Запланувати", "sc:ok"), _b("✖️ Скасувати", "sc:x")
+    ]])
+    await m.answer(
+        f"Перевірте:\n\nЧат: {d['sc_title']}\n🕒 {when_text(int(when.timestamp()))} "
+        f"({TZ_NAME})\n\nТекст:\n{preview}",
+        reply_markup=kb,
+    )
+
+
 # ---------- блокування, FAQ і підтримка ----------
 class BanMiddleware(BaseMiddleware):
     """Мовчки відсікає всі дії заблокованих користувачів."""
@@ -2305,6 +3130,12 @@ FAQ = (
     "Після парсингу під файлом з'являється кнопка: топ-10 найактивніших, "
     "години піку й повний рейтинг у CSV. Дані зберігаються лише для "
     "вашого останнього парсингу.\n\n"
+    "11. Що ще вміє бот?\n"
+    "📈 Аналітика каналу: підписники, перегляди, частота постів, найкращі пости.\n"
+    "🔬 Аудит учасників: активні, неактивні, боти й видалені акаунти (файл CSV).\n"
+    "🔎 Пошук чатів: публічні чати й канали за словами, список посилань.\n"
+    "📅 Відкладені пости: публікація у вибраний чат у вказаний час від вашого "
+    "акаунта (потрібен /login і права публікувати).\n\n"
     "Не знайшли відповіді? /support"
 )
 
