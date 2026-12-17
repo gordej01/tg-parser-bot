@@ -991,7 +991,7 @@ def _b(text, data):
 def cabinet_kb(uid):
     return InlineKeyboardMarkup(inline_keyboard=[
         [_b("👥 Парсинг чатів", "mm:chat"), _b("💬 Коментарі", "mm:comm")],
-        [_b("📋 Доступні чати", "pc:open")],
+        [_b("📋 Доступні чати", "pc:open"), _b("👤 Мої чати", "pm:open")],
         [_b("📈 Аналітика каналу", "tl:analytics"), _b("🔬 Аудит учасників", "tl:audit")],
         [_b("🔎 Пошук чатів", "tl:search"), _b("🔔 Моніторинг слів", "tl:monitor")],
         [_b("📅 Відкладені пости", "tl:sched"), _b("📊 Статистика чату", "mm:stats")],
@@ -1107,6 +1107,8 @@ async def main_cb(cb: CallbackQuery):
             text = ("🗂 Мої сесії\n\nВаш акаунт підключено. Парсинг іде від його "
                     "імені, сесія зберігається зашифрованою.")
             acc = [_b("🔄 Перепідключити", "cab:login"), _b("🚪 Вийти", "cab:logout")]
+            text += "\n\nУ «👤 Мої чати» можна обрати чат зі свого акаунта."
+            acc = [_b("👤 Мої чати", "pm:open")] + acc
         else:
             text = "🗂 Мої сесії\n\nВласний акаунт не підключено."
             if pool_available():
@@ -1336,7 +1338,11 @@ async def finish_login(m: Message, state: FSMContext, client):
     await restart_monitor(m.from_user.id)
     pending_logins.pop(m.from_user.id, None)
     await state.clear()
-    await m.answer("✅ Акаунт підключено. Тепер доступна команда /parse.")
+    await m.answer(
+        "✅ Акаунт підключено. Тепер доступна команда /parse.\n"
+        "Ваші чати можна обрати зі списку.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_b("👤 Мої чати", "pm:open")]]),
+    )
 
 
 @dp.message(Login.code)
@@ -1453,7 +1459,10 @@ async def run_parse(chat_id, uid, args):
         return
     trial = mode == "trial"
     # без свого акаунта або для чату з каталогу: готовий акаунт із пулу
-    args.use_pool = bool(getattr(args, "dialog_id", None)) or not get_user(uid)[1]
+    if getattr(args, "own", False):  # чат зі списку «Мої чати»: свій акаунт
+        args.use_pool = False
+    else:
+        args.use_pool = bool(getattr(args, "dialog_id", None)) or not get_user(uid)[1]
     if trial:
         args.limit = min(args.limit or TRIAL_MESSAGES, TRIAL_MESSAGES)
     busy_users.add(uid)
@@ -3713,6 +3722,161 @@ async def pc_cb(cb: CallbackQuery):
     await safe_edit(cb.message, f"Чат: {sel['title']}\nРежим: {label}", reply_markup=None)
     pool_sel.pop(uid, None)
     await run_parse(chat_id, uid, pc_args(sel, days, members))
+
+
+# ---------- «Мої чати» (групи власного акаунта користувача) ----------
+OWN_TTL = 600
+own_chats = {}   # user_id -> {"ts", "ver", "items": [{"id","title","count"}]}
+own_sel = {}     # user_id -> обраний чат
+own_view = {}    # user_id -> остання сторінка
+
+
+async def load_own_chats(uid):
+    items = []
+    async with tool_client(uid, allow_pool=False) as client:
+        async for d in client.iter_dialogs(limit=1000):
+            e = d.entity
+            if isinstance(e, Channel):
+                if e.broadcast or e.left or not e.megagroup:
+                    continue
+            elif isinstance(e, Chat):
+                if e.left or e.deactivated:
+                    continue
+            else:
+                continue
+            items.append({
+                "id": d.id, "title": d.name or "без назви",
+                "count": getattr(e, "participants_count", None) or 0,
+            })
+    items.sort(key=lambda x: -x["count"])
+    now = time.time()
+    own_chats[uid] = {"ts": now, "ver": int(now) % 1000000, "items": items}
+
+
+def own_page(uid, page):
+    c = own_chats[uid]
+    items, ver = c["items"], c["ver"]
+    pages = max(1, (len(items) + PC_PER_PAGE - 1) // PC_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    own_view[uid] = page
+    start = page * PC_PER_PAGE
+    rows = []
+    for i, it in enumerate(items[start:start + PC_PER_PAGE]):
+        cnt = f" · {fmt_num(it['count'])}" if it["count"] else ""
+        rows.append([_b(f"👥 {it['title'][:38]}{cnt}", f"pm:s:{start + i}:{ver}")])
+    nav = []
+    if page > 0:
+        nav.append(_b("⬅️", f"pm:pg:{page - 1}"))
+    nav.append(_b(f"{page + 1}/{pages}", "pm:noop"))
+    if page < pages - 1:
+        nav.append(_b("➡️", f"pm:pg:{page + 1}"))
+    rows.append(nav)
+    rows.append([_b("🔄 Оновити", "pm:refresh"), _b("⬅️ Назад", "cab:menu")])
+    text = (f"👤 Мої чати\nОберіть чат зі свого акаунта:\n"
+            f"Сторінка {page + 1}/{pages} · усього {len(items)}")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def open_own_chats(chat_id, uid, force=False):
+    c = own_chats.get(uid)
+    if force or not c or time.time() - c["ts"] > OWN_TTL:
+        async def work(status):
+            await safe_edit(status, "⏳ Завантажую ваші чати…")
+            await load_own_chats(uid)
+            try:
+                await status.delete()
+            except Exception:
+                pass
+        await run_guarded(chat_id, uid, work)
+    c = own_chats.get(uid)
+    if not c:
+        return
+    if not c["items"]:
+        return await bot.send_message(
+            chat_id, "У вашому акаунті немає груп.", reply_markup=back_kb()
+        )
+    text, kb = own_page(uid, 0)
+    await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("pm:"))
+async def own_cb(cb: CallbackQuery):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    parts = cb.data.split(":")
+    what = parts[1]
+    if what == "noop":
+        return await cb.answer()
+
+    if what in ("open", "refresh"):
+        await cb.answer()
+        if not get_user(uid)[1]:
+            return await bot.send_message(
+                chat_id, "Спочатку увійдіть у свій акаунт: /login"
+            )
+        if not (has_sub(uid) or trial_available(uid)):
+            return await bot.send_message(chat_id, "Ця функція доступна за підпискою: /buy")
+        if what == "refresh":
+            try:
+                await cb.message.delete()
+            except Exception:
+                pass
+        return await open_own_chats(chat_id, uid, force=(what == "refresh"))
+
+    if what in ("pg", "back"):
+        if uid not in own_chats:
+            return await cb.answer("Список застарів, відкрийте заново", show_alert=True)
+        page = int(parts[2]) if what == "pg" else own_view.get(uid, 0)
+        text, kb = own_page(uid, page)
+        await safe_edit(cb.message, text, reply_markup=kb)
+        return await cb.answer()
+
+    if what == "s":
+        c, idx, ver = own_chats.get(uid), int(parts[2]), parts[3]
+        if not c or ver != str(c["ver"]) or idx >= len(c["items"]):
+            return await cb.answer("Список оновився, відкрийте заново", show_alert=True)
+        it = c["items"][idx]
+        own_sel[uid] = dict(it)
+        cnt = f"\nУчасників: {fmt_num(it['count'])}" if it["count"] else ""
+        await cb.answer()
+        return await safe_edit(
+            cb.message, f"Чат: {it['title']}{cnt}\n\nЩо зібрати?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [_b("👥 Усі учасники", "pm:m:all")],
+                [_b("✍️ Писали за період", "pm:m:w")],
+                [_b("⬅️ До списку", "pm:back")],
+            ]),
+        )
+
+    sel = own_sel.get(uid)
+    if not sel:
+        return await cb.answer("Оберіть чат заново", show_alert=True)
+
+    if what == "m" and parts[2] == "w":
+        await cb.answer()
+        return await safe_edit(
+            cb.message, f"Чат: {sel['title']}\n\nЗа який період зібрати тих, хто писав?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [_b(t, f"pm:d:{d}") for t, d in DAY_CHOICES[:2]],
+                [_b(t, f"pm:d:{d}") for t, d in DAY_CHOICES[2:]],
+                [_b("⬅️ До списку", "pm:back")],
+            ]),
+        )
+
+    if what == "m" and parts[2] == "all":
+        days, members, label = 0, True, "усі учасники"
+    elif what == "d":
+        days, members = int(parts[2]), False
+        label = f"писали за {period_text(days)}"
+    else:
+        return await cb.answer()
+    await cb.answer()
+    await safe_edit(cb.message, f"Чат: {sel['title']}\nРежим: {label}", reply_markup=None)
+    own_sel.pop(uid, None)
+    args = argparse.Namespace(
+        target=sel["title"], days=days, limit=0, keep_admins=False, keep_bots=False,
+        dialog_id=sel["id"], own=True, members=members,
+    )
+    await run_parse(chat_id, uid, args)
 
 
 # ---------- блокування, FAQ і підтримка ----------
