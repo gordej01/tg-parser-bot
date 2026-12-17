@@ -108,9 +108,9 @@ SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "").strip()  # напр. @your_su
 TRIAL_MESSAGES = int(os.getenv("TRIAL_MESSAGES", "1000"))  # 0 = пробний вимкнено
 BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобекап вимкнено
 
-MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "200000"))
+MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "500000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
-POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "200000"))  # ліміт для готових акаунтів
+POOL_MAX_MESSAGES = int(os.getenv("POOL_MAX_MESSAGES", "500000"))  # ліміт для готових акаунтів
 POOL_JOINS_PER_DAY = int(os.getenv("POOL_JOINS_PER_DAY", "10"))  # вступів у чати на акаунт за добу
 MAX_MONITORS = int(os.getenv("MAX_MONITORS", "20"))  # одночасних моніторингів слів (постійних з'єднань)
 
