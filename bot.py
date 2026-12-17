@@ -479,6 +479,19 @@ def pool_pick(need_join=False):
     return None
 
 
+def pool_pick_among(ids):
+    """Вільний акаунт пулу з переліку ids: (id, session, proxy) або None."""
+    rows = db.execute(
+        "SELECT id, session, proxy FROM pool_accounts "
+        "WHERE status!='dead' AND cooldown_until<=? ORDER BY last_used",
+        (int(time.time()),),
+    ).fetchall()
+    for pid, session, proxy in rows:
+        if pid in ids and pid not in pool_busy:
+            return pid, session, proxy
+    return None
+
+
 def pool_mark(pid, status, cooldown=0):
     db.execute(
         "UPDATE pool_accounts SET status=?, cooldown_until=? WHERE id=?",
@@ -605,14 +618,18 @@ async def collect(uid, args, progress, st):
     """Собирает юзернеймы и статистику; промежуточный результат хранит в st."""
     pool_id, proxy, joined = None, None, None  # joined: чат, у який вступив акаунт пулу
     shared = None  # відкритий клієнт моніторингу цього користувача (одна сесія = одне з'єднання)
+    dialog_id = getattr(args, "dialog_id", None)  # чат зі списку «Доступні чати»
     if getattr(args, "use_pool", False):
-        post = parse_post_link(args.target)
+        post = None if dialog_id else parse_post_link(args.target)
         if post and isinstance(post[0], int):
             raise RuntimeError(
                 "Для посилання на пост приватного каналу потрібен ваш акаунт: /login. "
                 "Готові акаунти приймають публічні чати та посилання-запрошення (t.me/+...)."
             )
-        row = pool_pick(need_join=bool(invite_hash(args.target)))
+        if dialog_id:
+            row = pool_pick_among(args.pool_ids)
+        else:
+            row = pool_pick(need_join=bool(invite_hash(args.target)))
         if not row:
             raise RuntimeError(
                 "Усі готові акаунти зараз зайняті або вичерпали ліміт вступів "
@@ -655,9 +672,16 @@ async def collect(uid, args, progress, st):
         cap = POOL_MAX_MESSAGES if pool_id else MAX_MESSAGES
         limit = min(args.limit or cap, cap)
 
-        post = parse_post_link(args.target)
-        h = invite_hash(args.target) if pool_id else None
-        if h:
+        post = None if dialog_id else parse_post_link(args.target)
+        h = invite_hash(args.target) if pool_id and not dialog_id else None
+        if dialog_id:
+            entity = await find_dialog_entity(client, dialog_id)
+            if entity is None:
+                pool_chat_cache["ts"] = 0  # список застарів
+                raise RuntimeError(
+                    "Готовий акаунт більше не в цьому чаті. Оновіть список чатів."
+                )
+        elif h:
             entity, was_joined = await pool_enter(client, h, pool_id)
             if was_joined:
                 joined = entity
@@ -685,6 +709,29 @@ async def collect(uid, args, progress, st):
         seen = 0
         last_edit = 0.0
         kw = {"reply_to": post[1]} if post else {}  # комментарии под постом
+
+        if getattr(args, "members", False):  # режим «усі учасники»
+            try:
+                async for u in client.iter_participants(
+                    entity, limit=limit, aggressive=isinstance(entity, Channel)
+                ):
+                    seen += 1
+                    st["seen"] = seen
+                    if (isinstance(u, User) and not u.deleted and u.username
+                            and u.id not in admin_ids
+                            and (args.keep_bots or not u.bot)):
+                        collected.setdefault(f"@{u.username}", None)
+                    now = time.monotonic()
+                    if seen % 500 == 0 and now - last_edit > 3:
+                        last_edit = now
+                        await progress(
+                            f"⏳ Перевірено учасників: {seen} | юзернеймів: {len(collected)}"
+                        )
+            except ChatAdminRequiredError:
+                raise RuntimeError(
+                    "Telegram не віддає список учасників цього чату (він прихований)."
+                )
+            return title, seen, list(collected)
 
         try:
             async for msg in client.iter_messages(entity, limit=limit, **kw):
@@ -765,6 +812,7 @@ HELP = (
     "/support: звернутися в підтримку\n"
     "\n<b>Парсинг:</b> просто надішліть посилання на чат або @username, "
     "налаштування оберете кнопками.\n"
+    "Або відкрийте в меню «📋 Доступні чати»: готові групи зі списку, без посилань.\n"
     "Щоб зібрати тих, хто коментує пост каналу, надішліть посилання на пост "
     "(t.me/канал/123).\n"
     "Після парсингу доступна кнопка «📊 Статистика чату»: топ активних і години піку.\n"
@@ -824,6 +872,12 @@ def welcome_text():
         "• учасники й активні з груп, коментатори постів",
         "• публічні чати та приватні за посиланням-запрошенням",
         "• період і фільтр адмінів обираєте кнопками, результат файлом",
+    ]
+    if has_pool:
+        lines.append(
+            "• каталог чатів готових акаунтів: обираєте зі списку, база за хвилину"
+        )
+    lines += [
         "",
         "📊 <b>Аналітика</b>",
         "• статистика чату: топ активних і години піку",
@@ -937,6 +991,7 @@ def _b(text, data):
 def cabinet_kb(uid):
     return InlineKeyboardMarkup(inline_keyboard=[
         [_b("👥 Парсинг чатів", "mm:chat"), _b("💬 Коментарі", "mm:comm")],
+        [_b("📋 Доступні чати", "pc:open")],
         [_b("📈 Аналітика каналу", "tl:analytics"), _b("🔬 Аудит учасників", "tl:audit")],
         [_b("🔎 Пошук чатів", "tl:search"), _b("🔔 Моніторинг слів", "tl:monitor")],
         [_b("📅 Відкладені пости", "tl:sched"), _b("📊 Статистика чату", "mm:stats")],
@@ -1397,7 +1452,8 @@ async def run_parse(chat_id, uid, args):
     if not mode:
         return
     trial = mode == "trial"
-    args.use_pool = not get_user(uid)[1]  # без свого акаунта: готовий акаунт із пулу
+    # без свого акаунта або для чату з каталогу: готовий акаунт із пулу
+    args.use_pool = bool(getattr(args, "dialog_id", None)) or not get_user(uid)[1]
     if trial:
         args.limit = min(args.limit or TRIAL_MESSAGES, TRIAL_MESSAGES)
     busy_users.add(uid)
@@ -2055,6 +2111,7 @@ async def pool_del(m: Message, command: CommandObject):
         return await m.answer("/pooldel <id>")
     cur = db.execute("DELETE FROM pool_accounts WHERE id=?", (int(arg),))
     db.commit()
+    pool_chat_cache["ts"] = 0  # список чатів каталогу треба перебудувати
     await m.answer("Видалено." if cur.rowcount else "Такого акаунта немає.")
 
 
@@ -2108,6 +2165,7 @@ async def finish_pool_add(m: Message, state: FSMContext, item):
     await client.disconnect()
     pending_pool.pop(m.from_user.id, None)
     await state.clear()
+    pool_chat_cache["ts"] = 0  # новий акаунт: список чатів каталогу оновиться
     await m.answer(
         f"✅ Додано в пул: #{cur.lastrowid} {item['label']} "
         f"({me.first_name}, id {me.id}). Перевірка: /pool"
@@ -3454,6 +3512,209 @@ async def monitors_admin(m: Message):
     await m.answer("\n".join(lines))
 
 
+# ---------- каталог «Доступні чати» (групи готових акаунтів) ----------
+PC_PER_PAGE = 9
+PC_TTL = int(os.getenv("POOL_CHATS_TTL", "1800"))    # скільки секунд список свіжий
+pool_chat_cache = {"ts": 0, "ver": 0, "items": []}   # items: {"id","title","count","pools"}
+pool_chat_lock = asyncio.Lock()
+pool_sel = {}    # user_id -> обраний чат
+pool_view = {}   # user_id -> остання відкрита сторінка
+
+
+async def build_pool_chats(force=False):
+    """Збирає групи всіх живих акаунтів пулу, прибирає дублі, сортує за розміром."""
+    async with pool_chat_lock:
+        fresh = time.time() - pool_chat_cache["ts"] < PC_TTL
+        if not force and pool_chat_cache["items"] and fresh:
+            return
+        rows = db.execute(
+            "SELECT id, session, proxy FROM pool_accounts "
+            "WHERE status!='dead' AND cooldown_until<=?", (int(time.time()),)
+        ).fetchall()
+        merged = {}
+        for pid, enc, proxy in rows:
+            if pid in pool_busy:
+                continue
+            client = TelegramClient(
+                StringSession(fernet.decrypt(enc).decode()), API_ID, API_HASH,
+                flood_sleep_threshold=60, proxy=parse_proxy(proxy),
+            )
+            pool_busy.add(pid)
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    pool_mark(pid, "dead")
+                    await notify_problem(
+                        f"pool{pid}", f"⚠️ Пул: акаунт #{pid} розлогінено."
+                    )
+                    continue
+                async for d in client.iter_dialogs(limit=1000):
+                    ent = d.entity
+                    if isinstance(ent, Channel):
+                        if ent.broadcast or ent.left or not ent.megagroup:
+                            continue
+                    elif isinstance(ent, Chat):
+                        if ent.left or ent.deactivated:
+                            continue
+                    else:
+                        continue
+                    it = merged.setdefault(d.id, {
+                        "id": d.id, "title": d.name or "без назви",
+                        "count": 0, "pools": [],
+                    })
+                    it["count"] = max(
+                        it["count"], getattr(ent, "participants_count", None) or 0
+                    )
+                    it["pools"].append(pid)
+            except FloodWaitError as ex:
+                pool_mark(pid, "cooldown", ex.seconds)
+            except (AuthKeyUnregisteredError, UserDeactivatedBanError, PhoneNumberBannedError):
+                pool_mark(pid, "dead")
+                await notify_problem(
+                    f"pool{pid}", f"🚫 Пул: акаунт #{pid} заблоковано або відкликано."
+                )
+            except Exception:
+                logging.exception("Пул #%s: не вдалося зібрати список чатів", pid)
+            finally:
+                pool_busy.discard(pid)
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+        if not merged and pool_chat_cache["items"]:
+            return  # усі акаунти зайняті: лишаємо старий список
+        items = sorted(merged.values(), key=lambda x: -x["count"])
+        pool_chat_cache.update(
+            ts=time.time(), ver=int(time.time()) % 1000000, items=items
+        )
+
+
+def pc_page(uid, page):
+    items, ver = pool_chat_cache["items"], pool_chat_cache["ver"]
+    pages = max(1, (len(items) + PC_PER_PAGE - 1) // PC_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    pool_view[uid] = page
+    start = page * PC_PER_PAGE
+    rows = []
+    for i, it in enumerate(items[start:start + PC_PER_PAGE]):
+        cnt = f" · {fmt_num(it['count'])}" if it["count"] else ""
+        rows.append([_b(f"👥 {it['title'][:38]}{cnt}", f"pc:s:{start + i}:{ver}")])
+    nav = []
+    if page > 0:
+        nav.append(_b("⬅️", f"pc:pg:{page - 1}"))
+    nav.append(_b(f"{page + 1}/{pages}", "pc:noop"))
+    if page < pages - 1:
+        nav.append(_b("➡️", f"pc:pg:{page + 1}"))
+    rows.append(nav)
+    rows.append([_b("🔄 Оновити", "pc:refresh"), _b("⬅️ Назад", "cab:menu")])
+    text = (f"📋 Доступні чати\nОберіть чат для парсингу:\n"
+            f"Сторінка {page + 1}/{pages} · усього {len(items)}")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def open_pool_chats(chat_id, uid, force=False):
+    stale = time.time() - pool_chat_cache["ts"] >= PC_TTL
+    if force or stale or not pool_chat_cache["items"]:
+        async def work(status):
+            await safe_edit(status, "⏳ Збираю список чатів готових акаунтів…")
+            await build_pool_chats(force=force)
+            try:
+                await status.delete()
+            except Exception:
+                pass
+        await run_guarded(chat_id, uid, work)
+    if not pool_chat_cache["items"]:
+        return await bot.send_message(
+            chat_id, "Поки немає доступних чатів. Спробуйте пізніше.",
+            reply_markup=back_kb(),
+        )
+    text, kb = pc_page(uid, 0)
+    await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+def pc_args(sel, days, members):
+    return argparse.Namespace(
+        target=sel["title"], days=days, limit=0,
+        keep_admins=False, keep_bots=False,
+        dialog_id=sel["id"], pool_ids=list(sel["pools"]), members=members,
+    )
+
+
+@dp.callback_query(F.data.startswith("pc:"))
+async def pc_cb(cb: CallbackQuery):
+    uid, chat_id = cb.from_user.id, cb.message.chat.id
+    parts = cb.data.split(":")
+    what = parts[1]
+    if what == "noop":
+        return await cb.answer()
+
+    if what in ("open", "refresh"):
+        await cb.answer()
+        if not (has_sub(uid) or trial_available(uid)):
+            return await bot.send_message(chat_id, "Ця функція доступна за підпискою: /buy")
+        if not pool_available():
+            return await bot.send_message(chat_id, "Готових акаунтів зараз немає.")
+        if what == "refresh":
+            try:
+                await cb.message.delete()
+            except Exception:
+                pass
+        return await open_pool_chats(chat_id, uid, force=(what == "refresh"))
+
+    if what in ("pg", "back"):
+        if not pool_chat_cache["items"]:
+            return await cb.answer("Список порожній, відкрийте заново", show_alert=True)
+        page = int(parts[2]) if what == "pg" else pool_view.get(uid, 0)
+        text, kb = pc_page(uid, page)
+        await safe_edit(cb.message, text, reply_markup=kb)
+        return await cb.answer()
+
+    if what == "s":
+        idx, ver = int(parts[2]), parts[3]
+        items = pool_chat_cache["items"]
+        if ver != str(pool_chat_cache["ver"]) or idx >= len(items):
+            return await cb.answer("Список оновився, відкрийте заново", show_alert=True)
+        it = items[idx]
+        pool_sel[uid] = dict(it)
+        cnt = f"\nУчасників: {fmt_num(it['count'])}" if it["count"] else ""
+        await cb.answer()
+        return await safe_edit(
+            cb.message, f"Чат: {it['title']}{cnt}\n\nЩо зібрати?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [_b("👥 Усі учасники", "pc:m:all")],
+                [_b("✍️ Писали за період", "pc:m:w")],
+                [_b("⬅️ До списку", "pc:back")],
+            ]),
+        )
+
+    sel = pool_sel.get(uid)
+    if not sel:
+        return await cb.answer("Оберіть чат заново", show_alert=True)
+
+    if what == "m" and parts[2] == "w":
+        await cb.answer()
+        return await safe_edit(
+            cb.message, f"Чат: {sel['title']}\n\nЗа який період зібрати тих, хто писав?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [_b(t, f"pc:d:{d}") for t, d in DAY_CHOICES[:2]],
+                [_b(t, f"pc:d:{d}") for t, d in DAY_CHOICES[2:]],
+                [_b("⬅️ До списку", "pc:back")],
+            ]),
+        )
+
+    if what == "m" and parts[2] == "all":
+        days, members, label = 0, True, "усі учасники"
+    elif what == "d":
+        days, members = int(parts[2]), False
+        label = f"писали за {period_text(days)}"
+    else:
+        return await cb.answer()
+    await cb.answer()
+    await safe_edit(cb.message, f"Чат: {sel['title']}\nРежим: {label}", reply_markup=None)
+    pool_sel.pop(uid, None)
+    await run_parse(chat_id, uid, pc_args(sel, days, members))
+
+
 # ---------- блокування, FAQ і підтримка ----------
 class BanMiddleware(BaseMiddleware):
     """Мовчки відсікає всі дії заблокованих користувачів."""
@@ -3557,7 +3818,9 @@ FAQ = (
     "посилання-запрошення. Готові акаунти бота вступають за запрошенням самі.\n\n"
     "3. Чому в списку не всі учасники?\n"
     "Бот збирає тих, хто писав у чаті за обраний період і має @username. "
-    "Мовчазні учасники й люди без юзернейма до списку не потрапляють.\n\n"
+    "Мовчазні учасники й люди без юзернейма до списку не потрапляють. "
+    "Режим «Усі учасники» у «📋 Доступні чати» бере весь список, але теж лише "
+    "тих, у кого є @username.\n\n"
     "4. Скільки триває парсинг і як зупинити?\n"
     "Залежить від розміру чату. Кнопка «⛔ Зупинити» перериває парсинг і "
     "надсилає все, що вже зібрано.\n\n"
@@ -3581,6 +3844,8 @@ FAQ = (
     "години піку й повний рейтинг у CSV. Дані зберігаються лише для "
     "вашого останнього парсингу.\n\n"
     "11. Що ще вміє бот?\n"
+    "📋 Доступні чати: готові групи з акаунтів бота, відсортовані за розміром. "
+    "Обираєте чат і режим «усі учасники» або «писали за період».\n"
     "📈 Аналітика каналу: підписники, перегляди, частота постів, найкращі пости.\n"
     "🔬 Аудит учасників: активні, неактивні, боти й видалені акаунти (файл CSV).\n"
     "🔎 Пошук чатів: публічні чати й канали за словами, список посилань.\n"
