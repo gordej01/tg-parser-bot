@@ -107,6 +107,9 @@ STAR_UAH = float(os.getenv("STAR_UAH", "0.55"))     # примерно грн з
 SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "").strip()  # напр. @your_support
 TRIAL_MESSAGES = int(os.getenv("TRIAL_MESSAGES", "1000"))  # 0 = пробний вимкнено
 BACKUP_HOURS = int(os.getenv("BACKUP_HOURS", "24"))         # 0 = автобекап вимкнено
+NUDGE_PCT = int(os.getenv("NUDGE_PCT", "10"))       # знижка в нагадуванні; 0 = нагадування вимкнені
+NUDGE_HOURS = int(os.getenv("NUDGE_HOURS", "48"))   # скільки годин діє ця знижка
+REPORT_HOUR = int(os.getenv("REPORT_HOUR", "9"))    # година щоденної зведення; -1 = вимкнено
 
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "500000"))
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))
@@ -160,6 +163,17 @@ add_column("users", "banned", "INTEGER DEFAULT 0")
 add_column("users", "ban_reason", "TEXT")
 add_column("payments", "plan", "TEXT")
 add_column("uah_payments", "promo", "TEXT")
+add_column("users", "created_ts", "INTEGER")
+add_column("users", "trial_ts", "INTEGER")
+add_column("users", "offer_pct", "INTEGER DEFAULT 0")
+add_column("users", "offer_until", "INTEGER DEFAULT 0")
+add_column("users", "no_promo", "INTEGER DEFAULT 0")
+add_column("users", "trial_nudged", "INTEGER DEFAULT 0")
+add_column("users", "winback_until", "INTEGER DEFAULT 0")
+db.execute(
+    "CREATE TABLE IF NOT EXISTS nudges(user_id INTEGER, kind TEXT, ts INTEGER)"
+)
+db.commit()
 db.executescript(
     """
     CREATE TABLE IF NOT EXISTS promos(
@@ -273,8 +287,22 @@ def base_discount(uid):
     n = paid_count(uid)
     for need, p in LOYALTY:
         if n >= need:
-            return max(pct, p)
-    return pct
+            pct = max(pct, p)
+            break
+    return max(pct, offer_pct(uid))
+
+
+def offer_pct(uid):
+    """Тимчасова знижка з нагадування, якщо вона ще діє."""
+    row = db.execute(
+        "SELECT offer_pct, offer_until FROM users WHERE user_id=?", (uid,)
+    ).fetchone()
+    return row[0] or 0 if row and (row[1] or 0) > time.time() else 0
+
+
+def clear_offer(uid):
+    db.execute("UPDATE users SET offer_pct=0, offer_until=0 WHERE user_id=?", (uid,))
+    db.commit()
 
 
 def promo_valid(code, uid):
@@ -1218,6 +1246,7 @@ async def paid(m: Message):
         return  # этот платёж уже учтён
     new = extend_sub(uid, days)
     consume_promo(uid, promo)
+    clear_offer(uid)
     await m.answer(f"✅ Сплачено. Підписка активна до {fmt_date(new)}.")
     note = f", промокод {promo}" if promo else ""
     await notify_admins(
@@ -1506,7 +1535,10 @@ async def run_parse(chat_id, uid, args):
 
     title, seen, names = st["title"], st["seen"], list(st["names"])
     if trial:
-        db.execute("UPDATE users SET trial_used=1 WHERE user_id=?", (uid,))
+        db.execute(
+            "UPDATE users SET trial_used=1, trial_ts=? WHERE user_id=?",
+            (int(time.time()), uid),
+        )
     db.execute(
         "UPDATE parse_log SET title=?, seen=?, found=? WHERE id=?",
         (title, seen, len(names), log_id),
@@ -1660,7 +1692,10 @@ async def link_sent(m: Message):
 # ---------- общие помощники ----------
 def touch_user(u):
     """Создаёт запись пользователя и запоминает его username."""
-    db.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (u.id,))
+    db.execute(
+        "INSERT OR IGNORE INTO users(user_id, created_ts) VALUES(?,?)",
+        (u.id, int(time.time())),
+    )
     db.execute("UPDATE users SET uname=? WHERE user_id=?", (u.username, u.id))
     db.commit()
 
@@ -1803,6 +1838,7 @@ async def promo(m: Message, command: CommandObject):
 ADMIN_HELP = (
     "Команди адміна:\n"
     "/stats: дохід і статистика\n"
+    "/report: зведення за 24 години (щоранку приходить сама)\n"
     "/top: топ-10 покупців\n"
     "/user <id або @username>: усе про користувача\n"
     "/parses [id або @username]: хто і що парсив\n"
@@ -4161,6 +4197,167 @@ async def reminder_loop():
         await asyncio.sleep(3600)
 
 
+# ---------- нагадування тим, хто не купив ----------
+NUDGE_DAY = 86400
+NUDGE_WINDOW = 7 * 86400   # старішим подіям не пишемо
+NUDGE_BATCH = 20           # не більше стількох повідомлень за один прохід
+
+
+def nudge_candidates(now):
+    """[(user_id, "trial" | "expired", sub_until)]"""
+    free = ("COALESCE(u.banned,0)=0 AND COALESCE(u.no_promo,0)=0 AND NOT EXISTS("
+            "SELECT 1 FROM uah_payments p WHERE p.user_id=u.user_id AND p.status='pending')")
+    trial = db.execute(
+        "SELECT u.user_id, 'trial', 0 FROM users u WHERE u.trial_used=1 "
+        "AND COALESCE(u.sub_until,0)=0 AND COALESCE(u.trial_nudged,0)=0 AND " + free +
+        " AND COALESCE(u.trial_ts, (SELECT MAX(ts) FROM parse_log l "
+        "WHERE l.user_id=u.user_id)) BETWEEN ? AND ?",
+        (now - NUDGE_WINDOW, now - NUDGE_DAY),
+    ).fetchall()
+    expired = db.execute(
+        "SELECT u.user_id, 'expired', u.sub_until FROM users u "
+        "WHERE u.sub_until BETWEEN ? AND ? "
+        "AND COALESCE(u.winback_until,0)!=u.sub_until AND " + free,
+        (now - NUDGE_WINDOW, now - NUDGE_DAY),
+    ).fetchall()
+    return [r for r in trial + expired if r[0] not in ADMIN_IDS]
+
+
+def nudge_text(uid, kind):
+    head = ("👋 Ви спробували безкоштовний парсинг. З підпискою доступні повні "
+            "результати та всі інструменти."
+            if kind == "trial" else
+            "👋 Ваша підписка закінчилась. Повертайтеся, коли буде зручно.")
+    pct = discount_for(uid)
+    if offer_pct(uid) and pct == offer_pct(uid):
+        head += f"\n\n🎁 Для вас знижка {pct}% на {NUDGE_HOURS} год."
+    elif pct:
+        head += f"\n\n🎁 Ваша знижка: {pct}%."
+    return head
+
+
+async def send_nudge(uid, kind, sub_until):
+    now = int(time.time())
+    # спершу позначаємо, щоб повідомлення не повторилося навіть після збою
+    if kind == "trial":
+        db.execute("UPDATE users SET trial_nudged=1 WHERE user_id=?", (uid,))
+    else:
+        db.execute("UPDATE users SET winback_until=? WHERE user_id=?", (sub_until, uid))
+    if NUDGE_PCT > base_discount(uid):
+        db.execute(
+            "UPDATE users SET offer_pct=?, offer_until=? WHERE user_id=?",
+            (NUDGE_PCT, now + NUDGE_HOURS * 3600, uid),
+        )
+    db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_b("💳 Тарифи", "nudge:buy")],
+        [_b("🔕 Не нагадувати", "nudge:off")],
+    ])
+    try:
+        await bot.send_message(uid, nudge_text(uid, kind), reply_markup=kb)
+    except Exception as e:  # бот заблокований тощо
+        logging.info("Нагадування не доставлено %s: %s", uid, e)
+        return
+    db.execute("INSERT INTO nudges(user_id, kind, ts) VALUES(?,?,?)", (uid, kind, now))
+    db.commit()
+
+
+async def nudge_tick():
+    if NUDGE_PCT <= 0 or not 10 <= datetime.now(TZ).hour < 20:  # не турбуємо вночі
+        return
+    for uid, kind, sub_until in nudge_candidates(int(time.time()))[:NUDGE_BATCH]:
+        await send_nudge(uid, kind, sub_until)
+        await asyncio.sleep(0.2)
+
+
+@dp.callback_query(F.data.startswith("nudge:"))
+async def nudge_cb(cb: CallbackQuery):
+    what = cb.data.split(":", 1)[1]
+    if what == "off":
+        db.execute("UPDATE users SET no_promo=1 WHERE user_id=?", (cb.from_user.id,))
+        db.commit()
+        return await cb.answer("Добре, більше не нагадуватиму.", show_alert=True)
+    await cb.answer()
+    await send_tariffs(cb.from_user, cb.message.chat.id)
+
+
+# ---------- щоденна зведення адміну ----------
+def report_text(now=None):
+    now = int(now or time.time())
+    since = now - 86400
+
+    def one(sql, *args):
+        return db.execute(sql, args).fetchone()[0]
+
+    new_users = one("SELECT COUNT(*) FROM users WHERE created_ts>?", since)
+    trials = one("SELECT COUNT(*) FROM users WHERE trial_ts>?", since)
+    parses = one("SELECT COUNT(*) FROM parse_log WHERE ts>?", since)
+    stars, n1 = db.execute(
+        "SELECT COALESCE(SUM(stars),0), COUNT(*) FROM payments WHERE ts>?", (since,)
+    ).fetchone()
+    uah, n2 = db.execute(
+        "SELECT COALESCE(SUM(uah),0), COUNT(*) FROM uah_payments "
+        "WHERE status='approved' AND ts>?", (since,)
+    ).fetchone()
+    pending = one("SELECT COUNT(*) FROM uah_payments WHERE status='pending'")
+    active = one("SELECT COUNT(*) FROM users WHERE sub_until>?", now)
+    week = now - 7 * 86400
+    sent = one("SELECT COUNT(DISTINCT user_id) FROM nudges WHERE ts>?", week)
+    bought = one(
+        "SELECT COUNT(DISTINCT n.user_id) FROM nudges n WHERE n.ts>? AND ("
+        "EXISTS(SELECT 1 FROM payments p WHERE p.user_id=n.user_id AND p.ts>=n.ts) OR "
+        "EXISTS(SELECT 1 FROM uah_payments q WHERE q.user_id=n.user_id "
+        "AND q.status='approved' AND q.ts>=n.ts))", week
+    )
+    pool = db.execute("SELECT status, cooldown_until FROM pool_accounts").fetchall()
+    dead = sum(1 for st, _ in pool if st == "dead")
+    paused = sum(1 for st, cd in pool if st != "dead" and (cd or 0) > now)
+    lines = [
+        "🗓 Зведення за 24 години",
+        "",
+        f"Нових користувачів: {new_users}",
+        f"Пробних парсингів: {trials}",
+        f"Усього парсингів: {parses}",
+        f"Оплат: {n1 + n2} ({stars} ⭐ + {uah} грн, "
+        f"≈{round(stars * STAR_UAH) + uah} грн)",
+        f"Активних підписок: {active}",
+        f"Чекають перевірки: {pending}",
+        "",
+        f"Нагадування за 7 днів: отримали {sent}, з них купили {bought}",
+        f"Пул: готові {len(pool) - dead - paused}, на паузі {paused}, недоступні {dead}",
+    ]
+    if pool and dead == len(pool):
+        lines.append("⚠️ У пулі не лишилося робочих акаунтів.")
+    return "\n".join(lines)
+
+
+async def report_tick():
+    now = datetime.now(TZ)
+    today = now.strftime("%Y-%m-%d")
+    if REPORT_HOUR < 0 or now.hour < REPORT_HOUR or meta_get("last_report") == today:
+        return
+    meta_set("last_report", today)
+    await notify_admins(report_text())
+
+
+@dp.message(Command("report"), PRIVATE)
+async def report_cmd(m: Message):
+    if is_admin(m):
+        await m.answer(report_text())
+
+
+async def growth_loop():
+    await asyncio.sleep(20)
+    while True:
+        for name, tick in (("report", report_tick), ("nudge", nudge_tick)):
+            try:
+                await tick()
+            except Exception as e:
+                logging.exception("Помилка %s", name)
+                await notify_problem(name, f"⚠️ Збій ({name}): {e}")
+        await asyncio.sleep(900)
+
+
 # ---------- оплата гривнами (monobank) ----------
 class UahPay(StatesGroup):
     receipt = State()
@@ -4268,6 +4465,7 @@ async def uah_decide(cb: CallbackQuery):
         db.commit()
         new = extend_sub(uid, PLANS[key][0])
         consume_promo(uid, promo)
+        clear_offer(uid)
         mark = "✅ Підтверджено"
         user_text = f"✅ Оплата #{order} підтверджена. Підписка активна до {fmt_date(new)}."
     else:
@@ -4293,7 +4491,7 @@ async def uah_decide(cb: CallbackQuery):
 
 
 async def main():
-    global _reminder_task, _backup_task, _startup_task, _monitor_task
+    global _reminder_task, _backup_task, _startup_task, _monitor_task, _growth_task
     try:
         await bot.set_my_commands([
             BotCommand(command="start", description="Головне меню"),
@@ -4309,6 +4507,7 @@ async def main():
     _backup_task = asyncio.create_task(backup_loop())
     _startup_task = asyncio.create_task(startup_notice())
     _monitor_task = asyncio.create_task(monitor_loop())
+    _growth_task = asyncio.create_task(growth_loop())
     await dp.start_polling(bot)
 
 
