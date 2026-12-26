@@ -67,7 +67,7 @@ except ValueError as e:
 PLANS = {
     "7":  (7,  int(os.getenv("PRICE_7",  "200"))),
     "30": (30, int(os.getenv("PRICE_30", "600"))),
-    "90": (90, int(os.getenv("PRICE_90", "760"))),
+    "90": (90, int(os.getenv("PRICE_90", "1000"))),
 }
 # орієнтовна ціна в гривнях (тільки для показу, оплата зірками)
 UAH = {
@@ -188,6 +188,24 @@ db.executescript(
 db.commit()
 add_column("pool_accounts", "joins_day", "TEXT")
 add_column("pool_accounts", "joins_count", "INTEGER DEFAULT 0")
+
+
+def encrypt_old_proxies():
+    """Одноразово шифрує проксі, збережені відкритим текстом."""
+    rows = db.execute(
+        "SELECT id, proxy FROM pool_accounts WHERE proxy LIKE '%://%'"
+    ).fetchall()
+    for pid, proxy in rows:
+        db.execute(
+            "UPDATE pool_accounts SET proxy=? WHERE id=?",
+            (fernet.encrypt(proxy.encode()).decode(), pid),
+        )
+    db.commit()
+    if rows:
+        db.execute("VACUUM")  # прибирає старі відкриті значення з файлу бази
+
+
+encrypt_old_proxies()
 db.executescript(
     """
     CREATE TABLE IF NOT EXISTS scheduled(
@@ -451,6 +469,8 @@ def parse_proxy(s):
     """socks5://user:pass@host:port -> кортеж для Telethon (потрібен python-socks)."""
     if not s:
         return None
+    if "://" not in s:  # у базі проксі зашифрований
+        s = fernet.decrypt(s.encode()).decode()
     u = urlparse(s)
     return (u.scheme, u.hostname, u.port, True, u.username, u.password)
 
@@ -2168,7 +2188,8 @@ async def finish_pool_add(m: Message, state: FSMContext, item):
     session = client.session.save()
     cur = db.execute(
         "INSERT INTO pool_accounts(label, session, proxy) VALUES(?,?,?)",
-        (item["label"], fernet.encrypt(session.encode()), item["proxy"]),
+        (item["label"], fernet.encrypt(session.encode()),
+         fernet.encrypt(item["proxy"].encode()).decode() if item["proxy"] else None),
     )
     db.commit()
     await client.disconnect()
@@ -4182,22 +4203,6 @@ class UahPay(StatesGroup):
     receipt = State()
 
 
-@dp.callback_query(F.data == "uah")
-async def uah_menu(cb: CallbackQuery):
-    if not MONO_ON:
-        return await cb.answer("Оплата гривнями вимкнена", show_alert=True)
-    uid = cb.from_user.id
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=f"{days} днів: {uah_for(uid, key)} грн",
-            callback_data=f"uah:{key}",
-        )]
-        for key, (days, _) in PLANS.items()
-    ])
-    await cb.message.answer("Тариф для оплати гривнями:", reply_markup=kb)
-    await cb.answer()
-
-
 @dp.callback_query(F.data.startswith("uah:"))
 async def uah_plan(cb: CallbackQuery, state: FSMContext):
     key = cb.data.split(":", 1)[1]
@@ -4206,8 +4211,8 @@ async def uah_plan(cb: CallbackQuery, state: FSMContext):
     uid = cb.from_user.id
     amount = uah_for(uid, key)
     cur = db.execute(
-        "INSERT INTO uah_payments(user_id, plan, uah, ts, promo) "
-        "VALUES(?,?,?,?,?)",
+        "INSERT INTO uah_payments(user_id, plan, uah, ts, promo, status) "
+        "VALUES(?,?,?,?,?,'new')",
         (uid, key, amount, int(time.time()), applied_promo(uid)),
     )
     db.commit()
@@ -4235,12 +4240,12 @@ async def uah_plan(cb: CallbackQuery, state: FSMContext):
 @dp.message(UahPay.receipt, F.photo | F.document)
 async def uah_receipt(m: Message, state: FSMContext):
     order = (await state.get_data()).get("order")
-    await state.clear()
     touch_user(m.from_user)
     row = db.execute(
         "SELECT user_id, plan, uah, status FROM uah_payments WHERE id=?", (order,)
     ).fetchone()
-    if not row or row[3] != "pending":
+    if not row or row[3] not in ("new", "pending"):
+        await state.clear()
         return await m.answer("Замовлення не знайдено. Почніть заново: /buy")
     uid, key, amount, _ = row
     who = f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name
@@ -4252,11 +4257,23 @@ async def uah_receipt(m: Message, state: FSMContext):
                f"Від: {who} (id {uid})\n"
                f"Тариф: {PLANS[key][0]} днів, {amount} грн\n"
                f"Коментар має бути: P{order}")
+    # статус міняємо до відправки, щоб кнопки адміна одразу працювали
+    db.execute("UPDATE uah_payments SET status='pending' WHERE id=?", (order,))
+    db.commit()
+    delivered = False
     for admin in ADMIN_IDS:
         try:
             await m.copy_to(admin, caption=caption, reply_markup=kb)
+            delivered = True
         except Exception as e:
             logging.warning("Не вдалося надіслати чек адміну %s: %s", admin, e)
+    if not delivered:
+        db.execute(
+            "UPDATE uah_payments SET status='new' WHERE id=? AND status='pending'", (order,)
+        )
+        db.commit()
+        return await m.answer("Не вдалося надіслати квитанцію. Спробуйте ще раз за кілька хвилин.")
+    await state.clear()
     await m.answer("Квитанцію надіслано на перевірку. Очікуйте підтвердження.")
 
 
