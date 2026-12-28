@@ -66,12 +66,12 @@ except ValueError as e:
 # тарифы: ключ -> (дней, цена в звёздах)
 PLANS = {
     "7":  (7,  int(os.getenv("PRICE_7",  "600"))),
-    "30": (30, int(os.getenv("PRICE_30", "1400"))),
+    "30": (30, int(os.getenv("PRICE_30", "1800"))),
 }
 # орієнтовна ціна в гривнях (тільки для показу, оплата зірками)
 UAH = {
     "7":  int(os.getenv("UAH_7",  "300")),
-    "30": int(os.getenv("UAH_30", "700")),
+    "30": int(os.getenv("UAH_30", "900")),
 }
 
 # персональные скидки: DISCOUNTS=user_id:процент,user_id:процент
