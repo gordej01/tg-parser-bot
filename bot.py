@@ -65,13 +65,18 @@ except ValueError as e:
 
 # тарифы: ключ -> (дней, цена в звёздах)
 PLANS = {
-    "7":  (7,  int(os.getenv("PRICE_7",  "600"))),
-    "30": (30, int(os.getenv("PRICE_30", "1800"))),
+    "7":  (7,  int(os.getenv("PRICE_7",  "200"))),
+    "30": (30, int(os.getenv("PRICE_30", "600"))),
+    "90": (90, int(os.getenv("PRICE_90", "1000"))),
 }
+# тарифи, які зараз продаються. 90 днів прибрано з продажу, але лишено в PLANS:
+# так старі оплати й замовлення обробляються як раніше
+SALE_PLANS = ("7", "30")
 # орієнтовна ціна в гривнях (тільки для показу, оплата зірками)
 UAH = {
-    "7":  int(os.getenv("UAH_7",  "300")),
-    "30": int(os.getenv("UAH_30", "900")),
+    "7":  int(os.getenv("UAH_7",  "99")),
+    "30": int(os.getenv("UAH_30", "249")),
+    "90": int(os.getenv("UAH_90", "549")),
 }
 
 # персональные скидки: DISCOUNTS=user_id:процент,user_id:процент
@@ -660,6 +665,20 @@ async def stats_show(cb: CallbackQuery):
     await send_chat_stats(cb.message.chat.id, cb.from_user.id)
 
 
+def person_row(u):
+    def clean(x):  # один рядок на людину, без роздільника всередині імені
+        return " ".join((x or "").replace("|", " ").split()) or "—"
+
+    return (str(u.id), f"@{u.username}" if u.username else "—",
+            clean(u.first_name), clean(u.last_name))
+
+
+def result_file_text(st):
+    """Таблиця в txt: ID, Username, Имя, Фамилия."""
+    rows = [("ID", "Username", "Имя", "Фамилия"), *st.get("people", {}).values()]
+    return "\n".join(" | ".join(r) for r in rows)
+
+
 async def collect(uid, args, progress, st):
     """Собирает юзернеймы и статистику; промежуточный результат хранит в st."""
     pool_id, proxy, joined = None, None, None  # joined: чат, у який вступив акаунт пулу
@@ -749,6 +768,8 @@ async def collect(uid, args, progress, st):
                 pass
 
         collected = st.setdefault("names", {})
+        noname = st.setdefault("noname", {})  # id -> ім'я тих, у кого немає тега
+        people = st.setdefault("people", {})  # id -> рядок файлу
         cs = st.setdefault(
             "chat_stats", {"users": {}, "hours": [0] * 24, "total": 0}
         )
@@ -763,10 +784,14 @@ async def collect(uid, args, progress, st):
                 ):
                     seen += 1
                     st["seen"] = seen
-                    if (isinstance(u, User) and not u.deleted and u.username
+                    if (isinstance(u, User) and not u.deleted
                             and u.id not in admin_ids
                             and (args.keep_bots or not u.bot)):
-                        collected.setdefault(f"@{u.username}", None)
+                        people.setdefault(u.id, person_row(u))
+                        if u.username:
+                            collected.setdefault(f"@{u.username}", u.id)
+                        else:
+                            noname.setdefault(u.id, display_name(u))
                     now = time.monotonic()
                     if seen % 500 == 0 and now - last_edit > 3:
                         last_edit = now
@@ -793,8 +818,12 @@ async def collect(uid, args, progress, st):
                     if isinstance(sender, User) and (
                         args.keep_bots or not sender.bot
                     ):
+                        if not sender.deleted:
+                            people.setdefault(sender.id, person_row(sender))
                         if sender.username:
-                            collected.setdefault(f"@{sender.username}", None)
+                            collected.setdefault(f"@{sender.username}", sender.id)
+                        elif not sender.deleted:
+                            noname.setdefault(sender.id, display_name(sender))
                         rec = cs["users"].setdefault(
                             sender.id, [0, display_name(sender)]
                         )
@@ -1147,13 +1176,14 @@ def tariff_rows(uid):
             callback_data=f"plan:{key}",
         )]
         for key, (days, _) in PLANS.items()
+        if key in SALE_PLANS
     ]
 
 
 @dp.callback_query(F.data.startswith("plan:"))
 async def plan_choose(cb: CallbackQuery):
     key = cb.data.split(":", 1)[1]
-    if key not in PLANS:
+    if key not in SALE_PLANS:
         return await cb.answer("Невідомий тариф", show_alert=True)
     uid = cb.from_user.id
     rows = [[InlineKeyboardButton(
@@ -1191,7 +1221,7 @@ async def send_tariffs(user, chat_id):
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_plan(cb: CallbackQuery):
     key = cb.data.split(":", 1)[1]
-    if key not in PLANS:
+    if key not in SALE_PLANS:
         return await cb.answer("Невідомий тариф", show_alert=True)
     days = PLANS[key][0]
     price = price_for(cb.from_user.id, key)
@@ -1212,7 +1242,7 @@ async def pre_checkout(q: PreCheckoutQuery):
     key, _ = parse_payload(q.invoice_payload)
     if is_banned(q.from_user.id):
         return await q.answer(ok=False, error_message="Доступ заборонено.")
-    ok = key in PLANS and q.total_amount == price_for(q.from_user.id, key)
+    ok = key in SALE_PLANS and q.total_amount == price_for(q.from_user.id, key)
     await q.answer(
         ok=ok,
         error_message=None if ok else "Тариф змінився, повторіть /buy",
@@ -1560,14 +1590,15 @@ async def run_parse(chat_id, uid, args):
         kb = STATS_KB
 
     head = "⛔ Зупинено. " if stopped else ""
-    if not names:
+    noname = st.get("noname", {})
+    if not names and not noname:
         return await status_msg.edit_text(
-            f"{head}Чат: {title}\nПереглянуто: {seen}. Юзернеймів не знайдено.",
+            f"{head}Чат: {title}\nПереглянуто: {seen}. Людей не знайдено.",
             reply_markup=kb,
         )
 
     file = BufferedInputFile(
-        "\n".join(names).encode("utf-8"),
+        result_file_text(st).encode("utf-8"),
         f"usernames_{sanitize_filename(title)}.txt",
     )
     note = "\n(частковий результат, парсинг зупинено)" if stopped else ""
@@ -1577,7 +1608,7 @@ async def run_parse(chat_id, uid, args):
     await bot.send_document(
         chat_id, file,
         caption=(f"Чат: {title}\nПереглянуто: {seen}\n"
-                 f"Юзернеймів: {len(names)}{note}"),
+                 f"З тегом: {len(names)}\nБез тега: {len(noname)}{note}"),
         reply_markup=kb,
     )
     await status_msg.edit_text(
@@ -4364,7 +4395,7 @@ class UahPay(StatesGroup):
 @dp.callback_query(F.data.startswith("uah:"))
 async def uah_plan(cb: CallbackQuery, state: FSMContext):
     key = cb.data.split(":", 1)[1]
-    if key not in PLANS or not MONO_ON:
+    if key not in SALE_PLANS or not MONO_ON:
         return await cb.answer("Невідомий тариф", show_alert=True)
     uid = cb.from_user.id
     amount = uah_for(uid, key)
