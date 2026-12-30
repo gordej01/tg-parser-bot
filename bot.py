@@ -65,16 +65,18 @@ except ValueError as e:
 
 # тарифы: ключ -> (дней, цена в звёздах)
 PLANS = {
-    "7":  (7,  int(os.getenv("PRICE_7",  "600"))),
-    "30": (30, int(os.getenv("PRICE_30", "1800"))),
+    "7":  (7,  int(os.getenv("PRICE_7",  "200"))),
+    "30": (30, int(os.getenv("PRICE_30", "600"))),
+    "90": (90, int(os.getenv("PRICE_90", "1000"))),
 }
 # тарифи, які зараз продаються. 90 днів прибрано з продажу, але лишено в PLANS:
 # так старі оплати й замовлення обробляються як раніше
 SALE_PLANS = ("7", "30")
 # орієнтовна ціна в гривнях (тільки для показу, оплата зірками)
 UAH = {
-    "7":  int(os.getenv("UAH_7",  "300")),
-    "30": int(os.getenv("UAH_30", "900")),
+    "7":  int(os.getenv("UAH_7",  "99")),
+    "30": int(os.getenv("UAH_30", "249")),
+    "90": int(os.getenv("UAH_90", "549")),
 }
 
 # персональные скидки: DISCOUNTS=user_id:процент,user_id:процент
@@ -671,10 +673,13 @@ def person_row(u):
             clean(u.first_name), clean(u.last_name))
 
 
-def result_file_text(st):
-    """Таблиця в txt: ID, Username, Имя, Фамилия."""
-    rows = [("ID", "Username", "Имя", "Фамилия"), *st.get("people", {}).values()]
-    return "\n".join(" | ".join(r) for r in rows)
+def result_files(st):
+    """[(префікс файлу, текст)]: окремо юзернейми та окремо ID. Порожні пропускаємо."""
+    lists = (
+        ("usernames", list(st.get("names", {}))),
+        ("ids", [row[0] for row in st.get("people", {}).values()]),
+    )
+    return [(kind, "\n".join(items)) for kind, items in lists if items]
 
 
 async def collect(uid, args, progress, st):
@@ -1595,16 +1600,18 @@ async def run_parse(chat_id, uid, args):
             reply_markup=kb,
         )
 
-    file = BufferedInputFile(
-        result_file_text(st).encode("utf-8"),
-        f"usernames_{sanitize_filename(title)}.txt",
-    )
+    files = [
+        BufferedInputFile(text.encode("utf-8"), f"{kind}_{sanitize_filename(title)}.txt")
+        for kind, text in result_files(st)
+    ]
     note = "\n(частковий результат, парсинг зупинено)" if stopped else ""
     if trial:
         note += (f"\n\n🎁 Пробний парсинг: перші {TRIAL_MESSAGES} повідомлень. "
                  "Повний доступ: /buy")
-    await bot.send_document(
-        chat_id, file,
+    for file in files[:-1]:
+        await bot.send_document(chat_id, file)
+    await bot.send_document(  # підпис і кнопки під останнім файлом
+        chat_id, files[-1],
         caption=(f"Чат: {title}\nПереглянуто: {seen}\n"
                  f"З тегом: {len(names)}\nБез тега: {len(noname)}{note}"),
         reply_markup=kb,
